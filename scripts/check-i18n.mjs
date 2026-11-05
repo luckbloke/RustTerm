@@ -77,6 +77,13 @@ for (const m of main.matchAll(/(?:showPrompt|showConfirm|showAlert)\(\s*'([A-Za-
 }
 for (const m of html.matchAll(/data-i18n(?:-title|-placeholder)?="([A-Za-z][A-Za-z0-9_]*)"/g)) used.add(m[1]);
 
+// 变量间接引用：`const key = isVnc ? 'vncTitle' : ...` 之后 showPrompt(key, ...) 的
+// 第一个参数不是字面量，上面的模式匹配不到。把"任何等于已知词条名的字面量"都算作引用，
+// 否则这些词条会被误报成"未被引用"，容易在清理时被误删。
+for (const m of main.matchAll(/'([A-Za-z][A-Za-z0-9_]*)'/g)) {
+  if (zh.keys.has(m[1])) used.add(m[1]);
+}
+
 // errorText 内部用 return t('...') 取文案，也要算作引用
 for (const m of src.matchAll(/return\s+t\(\s*'([A-Za-z][A-Za-z0-9_]*)'/g)) used.add(m[1]);
 for (const m of src.matchAll(/^\s*case '[^']*':\s*\n\s*return t\(\s*'([A-Za-z][A-Za-z0-9_]*)'/gm)) used.add(m[1]);

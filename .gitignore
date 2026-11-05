@@ -65,3 +65,5 @@ known_hosts
 .tmp/
 tmp/
 .cache/
+# npm run build:release 使用的 MSVC 临时目录（见 README 的 LNK1104 排查）
+.build-tmp/

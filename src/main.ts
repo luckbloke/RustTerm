@@ -13,7 +13,7 @@ import {
 } from './i18n';
 import '@xterm/xterm/css/xterm.css';
 import {
-  connectRemote, closeRemote, setupRemoteListeners, makeFrameChannel,getRemoteDisplayMode,
+  connectRemote, closeRemote, setupRemoteListeners, makeFrameChannel,getRemoteDisplayMode, connectX11,
 } from './remote-desktop';
 
 // 注册 VNC/RDP 事件监听（全局一次）
@@ -97,6 +97,7 @@ const THEME_KEY = 'rustterm.theme';
 const FONT_KEY = 'rustterm.fontSize';
 const MACRO_KEY = 'rustterm.macros';
 const HOSTKEY_KEY = 'rustterm.hostKeyPolicy';
+const RDP_SECURITY_KEY = 'rustterm.rdpSecurityMode';
 const SHOW_HIDDEN_KEY = 'rustterm.sftpShowHidden';
 const FONT_STACK = 'Consolas, "Cascadia Mono", "Courier New", monospace';
 
@@ -105,6 +106,12 @@ type HostKeyPolicy = 'strict' | 'accept-new' | 'insecure';
 
 let hostKeyPolicy: HostKeyPolicy =
   (localStorage.getItem(HOSTKEY_KEY) as HostKeyPolicy) || 'accept-new';
+
+/** RDP 安全层模式：auto = 优先 NLA/CredSSP；tls = 纯 TLS（Windows Server 2008 兼容）。 */
+type RdpSecurityMode = 'auto' | 'tls';
+
+let rdpSecurityMode: RdpSecurityMode =
+  localStorage.getItem(RDP_SECURITY_KEY) === 'tls' ? 'tls' : 'auto';
 
 let lang: Lang = loadLang();
 let t: T = makeT(lang);
@@ -146,8 +153,8 @@ interface Tab {
   closed: boolean;
   /** 后端会话已结束（shell 退出/连接断开），但标签还留着供查看输出 */
   disconnected: boolean;
-  /** 远程桌面会话（VNC/RDP/SPICE）：term 是空壳，内容由 canvas 渲染 */
-  remote?: { sessionId: string; type: 'vnc' | 'rdp' | 'spice' } | null;
+  /** 远程桌面会话（VNC/RDP/SPICE）与内建 X 屏幕：term 是空壳，内容由 canvas 渲染 */
+  remote?: { sessionId: string; type: 'vnc' | 'rdp' | 'spice' | 'x11' } | null;
   /** 内置浏览器标签：内容由独立的 WebviewWindow 渲染 */
   browser?: { label: string; url: string } | null;
   /** 本地文件浏览器：当前目录 */
@@ -186,6 +193,8 @@ interface SavedSession {
   save_password: boolean;
   /** 'ssh' | 'vnc' | 'rdp' | 'spice'，旧存档缺省按 'ssh' 处理 */
   protocol?: string;
+  /** SSH 会话是否默认启用 X11 转发 */
+  x11?: boolean;
 }
 
 interface RemoteEntry {
@@ -206,7 +215,7 @@ interface RemoteEntry {
  * SSH 标签的连接信息。saveCurrentSession 需要从标签反查 host/port/user，
  * 不能从 tab.title 反解（title 可能是自定义的）。
  */
-const sshTabInfo = new Map<number, { host: string; port: number; user: string }>();
+const sshTabInfo = new Map<number, { host: string; port: number; user: string; x11: boolean }>();
 
 let tabs: Tab[] = [];
 let activeTab = 0;
@@ -398,6 +407,123 @@ function showAlert(titleKey: string, message: string): Promise<void> {
   });
 }
 
+/**
+ * 关掉当前打开的右键菜单。
+ *
+ * 菜单不是模态框，不参与 dialogBusy：它随时可能被"再右键一次"或点击别处打断，
+ * 所以这里保存 close 回调，让新菜单能先把上一个 await 以"取消"结束掉。
+ */
+let closeOpenMenu: ((id: string | null) => void) | null = null;
+
+function closeContextMenu(id: string | null): void {
+  const close = closeOpenMenu;
+  closeOpenMenu = null;
+  close?.(id);
+}
+
+/** 右键菜单的一项：可点项（可禁用、可标红）或一条分隔线。 */
+type MenuItem =
+  | { id: string; label: string; disabled?: boolean; danger?: boolean }
+  | { separator: true };
+
+/**
+ * 在鼠标位置弹出右键菜单，返回被点中的项 id；按 Esc / 点别处返回 null。
+ *
+ * 取代了早期"弹出文本框让用户输入 1/2/3"的做法：右键本来是指针操作，
+ * 却要用户改用键盘读编号，来回切换输入方式很别扭。
+ */
+function showContextMenu(items: MenuItem[], x: number, y: number): Promise<string | null> {
+  closeContextMenu(null);
+  const menu = $('ctx-menu');
+  menu.textContent = '';
+  menu.classList.remove('hidden');
+
+  const entries: HTMLDivElement[] = [];
+  for (const item of items) {
+    if ('separator' in item) {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      menu.appendChild(sep);
+      continue;
+    }
+    const el = document.createElement('div');
+    el.className = 'ctx-item'
+      + (item.disabled ? ' disabled' : '')
+      + (item.danger ? ' danger' : '');
+    el.setAttribute('role', 'menuitem');
+    const label = document.createElement('span');
+    label.className = 'ctx-label';
+    label.textContent = item.label;
+    el.appendChild(label);
+    if (item.disabled) {
+      // 禁用的项要能被读屏软件读出来，但鼠标点它不该有任何动作
+      el.setAttribute('aria-disabled', 'true');
+    } else {
+      el.tabIndex = -1;
+      el.onclick = () => closeContextMenu(item.id);
+      entries.push(el);
+    }
+    menu.appendChild(el);
+  }
+
+  // 先显示再量尺寸：贴着窗口右下角右键时，要把菜单夹回可视区域，
+  // 否则菜单会有一部分跑到窗口外面。
+  const rect = menu.getBoundingClientRect();
+  const margin = 4;
+  menu.style.left = `${Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin))}px`;
+  menu.style.top = `${Math.max(margin, Math.min(y, window.innerHeight - rect.height - margin))}px`;
+  entries[0]?.focus();
+
+  return new Promise((resolve) => {
+    const ac = new AbortController();
+    const { signal } = ac;
+    const finish = (id: string | null) => {
+      ac.abort();
+      menu.classList.add('hidden');
+      menu.textContent = '';
+      menu.onkeydown = null;
+      closeOpenMenu = null;
+      resolve(id);
+    };
+    closeOpenMenu = finish;
+
+    // 监听挂在捕获阶段：终端里的 mousedown 会被 xterm 消费掉，
+    // 只有捕获阶段才能保证"点别处就关菜单"一定生效。
+    document.addEventListener('mousedown', (e) => {
+      if (!menu.contains(e.target as Node)) finish(null);
+    }, { capture: true, signal });
+    document.addEventListener('contextmenu', (e) => {
+      if (!menu.contains(e.target as Node)) finish(null);
+    }, { capture: true, signal });
+    // 滚动或改变窗口大小后菜单位置就失效了，直接关掉而不是跟着漂移
+    document.addEventListener('wheel', () => finish(null), { capture: true, signal });
+    window.addEventListener('resize', () => finish(null), { signal });
+    window.addEventListener('blur', () => finish(null), { signal });
+
+    menu.oncontextmenu = (e) => e.preventDefault();
+    menu.onkeydown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(null);
+        return;
+      }
+      if (entries.length === 0) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        const index = entries.indexOf(document.activeElement as HTMLDivElement);
+        entries[(index + step + entries.length) % entries.length]?.focus();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        (document.activeElement as HTMLElement | null)?.click();
+      }
+    };
+  });
+}
+
 /** 后端错误码 → 当前语言的可读文案。 */
 function errText(err: unknown): string {
   return errorText(t, err);
@@ -449,7 +575,10 @@ function renderTabs(): void {
     el.appendChild(close);
 
     el.onclick = () => activateTab(index);
-    el.oncontextmenu = (e) => { e.preventDefault(); void showTabMenu(tab); };
+    el.oncontextmenu = (e) => {
+      e.preventDefault();
+      void showTabMenu(tab, e.clientX, e.clientY);
+    };
     el.ondragstart = (e) => { e.dataTransfer?.setData('text/plain', String(index)); el.classList.add('dragging'); };
     el.ondragend = () => el.classList.remove('dragging');
     el.ondragover = (e) => e.preventDefault();
@@ -471,15 +600,21 @@ function renderTabs(): void {
   });
 }
 
-async function showTabMenu(tab: Tab): Promise<void> {
-  const action = await showPrompt('tabMenuTitle', 'tabMenuBody', '', false, { title: tab.title });
+async function showTabMenu(tab: Tab, x: number, y: number): Promise<void> {
+  const action = await showContextMenu([
+    { id: 'rename', label: t('menuRename') },
+    { id: 'close', label: t('menuClose') },
+    { id: 'close-others', label: t('menuCloseOthers'), disabled: tabs.length < 2 },
+    { separator: true },
+    { id: 'color', label: t('menuSetColor') },
+  ], x, y);
   if (!action) return;
-  if (action === '1') {
+  if (action === 'rename') {
     const name = await showPrompt('tabRename', 'tabRenamePrompt', tab.title);
     if (name) { tab.title = name; renderTabs(); saveOpenTabs(); }
-  } else if (action === '2') {
+  } else if (action === 'close') {
     closeTab(tab);
-  } else if (action === '3') {
+  } else if (action === 'close-others') {
     // 先记住目标标签的原始下标：关闭其他标签后列表会收缩，indexOf 不再等于它。
     const keepIndex = tabs.indexOf(tab);
     for (const other of [...tabs]) if (other !== tab) closeTab(other, true);
@@ -491,7 +626,7 @@ async function showTabMenu(tab: Tab): Promise<void> {
     if (tabs.length === 0) showWelcome();
     else fitActive();
     saveOpenTabs();
-  } else if (action === '4') {
+  } else if (action === 'color') {
     const color = await showPrompt('tabColor', 'tabColorPrompt', tab.color || '');
     if (color !== null) { tab.color = color.trim(); renderTabs(); saveOpenTabs(); }
   }
@@ -580,7 +715,7 @@ function attachKeyHandler(term: Terminal): void {
  * - term 用一个空壳 xterm 占位，避免改动所有用到 tab.term 的代码路径
  *   （实际上不会 open、不会 write、不会 dispose 时出问题）
  */
-function createRemoteTab(sessionId: string, title: string, type: 'vnc' | 'rdp' | 'spice'): Tab {
+function createRemoteTab(sessionId: string, title: string, type: 'vnc' | 'rdp' | 'spice' | 'x11'): Tab {
   const wrapper = document.createElement('div');
   wrapper.className = 'term-pane';
   panesEl.appendChild(wrapper);
@@ -903,7 +1038,7 @@ async function refreshLocalFiles(tab: Tab): Promise<void> {
 
       li.oncontextmenu = (ev) => {
         ev.preventDefault();
-        void showLocalFileMenu(tab, entry);
+        void showLocalFileMenu(tab, entry, ev.clientX, ev.clientY);
       };
 
       list.appendChild(li);
@@ -920,40 +1055,42 @@ async function refreshLocalFiles(tab: Tab): Promise<void> {
   }
 }
 
-async function showLocalFileMenu(tab: Tab, entry: LocalEntry): Promise<void> {
-  const action = await showPrompt(
-    '本地文件',
-    '操作：\n1. 打开\n2. 在资源管理器中显示\n3. 重命名\n4. 删除\n\n输入编号：',
-    '1',
-  );
+async function showLocalFileMenu(tab: Tab, entry: LocalEntry, x: number, y: number): Promise<void> {
+  const action = await showContextMenu([
+    { id: 'open', label: t('menuOpen') },
+    { id: 'reveal', label: t('menuRevealInExplorer') },
+    { separator: true },
+    { id: 'rename', label: t('menuRename') },
+    { id: 'delete', label: t('menuDelete'), danger: true },
+  ], x, y);
   if (!action || tab.closed) return;
 
-  if (action === '1') {
+  if (action === 'open') {
     void invoke('local_open', { path: entry.path }).catch((e) => {
-      setStatus(`打开失败: ${errText(e)}`);
+      setStatus(t('localOpenFailed', { err: errText(e) }));
     });
-  } else if (action === '2') {
+  } else if (action === 'reveal') {
     void invoke('local_reveal', { path: entry.path }).catch(() => {});
-  } else if (action === '3') {
-    const newName = await showPrompt('重命名', '新名称：', entry.name);
+  } else if (action === 'rename') {
+    const newName = await showPrompt('localRenameTitle', 'localRenamePrompt', entry.name);
     if (!newName || newName === entry.name) return;
     try {
       await invoke('local_rename', { oldPath: entry.path, newName });
       void refreshLocalFiles(tab);
     } catch (e) {
-      setStatus(`重命名失败: ${errText(e)}`);
+      setStatus(t('localRenameFailed', { err: errText(e) }));
     }
-  } else if (action === '4') {
-    const ok = await showConfirm(
-      '删除',
-      `确定删除「${entry.name}」？${entry.is_dir ? '\n（目录会被递归删除）' : ''}`,
-    );
+  } else if (action === 'delete') {
+    // 目录是递归删除，确认文案必须把这一点说清楚
+    const ok = entry.is_dir
+      ? await showConfirm('localDeleteTitle', 'localDeleteConfirmDir', { name: entry.name })
+      : await showConfirm('localDeleteTitle', 'localDeleteConfirm', { name: entry.name });
     if (!ok) return;
     try {
       await invoke('local_delete', { path: entry.path, isDir: entry.is_dir });
       void refreshLocalFiles(tab);
     } catch (e) {
-      setStatus(`删除失败: ${errText(e)}`);
+      setStatus(t('localDeleteFailed', { err: errText(e) }));
     }
   }
 }
@@ -1354,6 +1491,32 @@ function currentSyncGroup(): number {
 }
 
 /**
+ * 打开/关闭同步输入。不含确认——面向用户的入口必须先问（见 toggleMultiExec）。
+ */
+function applyMultiExec(on: boolean): void {
+  if (on) {
+    const group = Math.max(0, ...tabs.map((x) => x.syncGroup)) + 1;
+    for (const tab of tabs) tab.syncGroup = group;
+    setStatus(t('multiExecOn', { group }));
+  } else {
+    for (const tab of tabs) tab.syncGroup = 0;
+    setStatus(t('multiExecOff'));
+  }
+  renderTabs();
+}
+
+/**
+ * 开启同步输入前的二次确认。
+ *
+ * 开启后每一个按键都会广播给组内所有标签，回车、y、Ctrl+C 这类"就地确认/中断"
+ * 也算在内：一次误触就等于在 N 台机器上同时执行了同一条命令。
+ * 所以开启方向必须确认，关闭方向（更安全）不需要。
+ */
+function confirmMultiExecOn(): Promise<boolean> {
+  return showConfirm('multiExecConfirmTitle', 'multiExecConfirmBody', { n: tabs.length });
+}
+
+/**
  * 工具栏"同步"按钮：全局开关。
  *
  * 旧实现只把"当前活动标签"加进同步组，其余标签的 syncGroup 仍是 0，
@@ -1361,16 +1524,9 @@ function currentSyncGroup(): number {
  * 现在：开启时所有标签进入同一组，关闭时全部退出；
  * 之后新建的标签会自动加入当前组（见 createTab / createRemoteTab）。
  */
-function toggleMultiExec(): void {
-  if (currentSyncGroup() > 0) {
-    for (const tab of tabs) tab.syncGroup = 0;
-    setStatus(t('multiExecOff'));
-  } else {
-    const group = Math.max(0, ...tabs.map((x) => x.syncGroup)) + 1;
-    for (const tab of tabs) tab.syncGroup = group;
-    setStatus(t('multiExecOn', { group }));
-  }
-  renderTabs();
+async function toggleMultiExec(): Promise<void> {
+  if (currentSyncGroup() > 0) { applyMultiExec(false); return; }
+  if (await confirmMultiExecOn()) applyMultiExec(true);
 }
 
 /* ==========================================================================
@@ -1509,6 +1665,32 @@ void listen<{ sessionId: string; data: number[] }>('pty:data', (event) => {
   if (found.tab.remote) return;
   const target = found.split && found.tab.split ? found.tab.split.term : found.tab.term;
   target.write(new Uint8Array(event.payload.data));
+});
+
+// SSH X11 转发状态：sshd 对 x11-req 的结论，外加兼容模式（反向端口转发）
+// 是否已经给远端设好了 DISPLAY。画面标签是否要打开由 openX11AfterSsh 决定，
+// 避免服务器拒绝时留一块黑屏；结论同时要写进状态栏——"没等到回复"以前是
+// 静默按成功处理的，用户只会看到远端 DISPLAY 是空的。
+type X11Outcome = {
+  status: 'accepted' | 'rejected' | 'timeout';
+  /** 兼容模式设置进远端 shell 的 DISPLAY；没走通时为 null。 */
+  display: string | null;
+};
+const x11Status = new Map<string, X11Outcome>();
+void listen<{ sessionId: string; status: string; display?: string | null }>('ssh:x11', (event) => {
+  const raw = event.payload;
+  const status: X11Outcome['status'] =
+    raw.status === 'accepted' || raw.status === 'rejected' ? raw.status : 'timeout';
+  const outcome: X11Outcome = { status, display: raw.display ?? null };
+  x11Status.set(raw.sessionId, outcome);
+
+  if (outcome.display) {
+    setStatus(t('sshX11Fallback', { display: outcome.display }));
+  } else if (status === 'rejected') {
+    setStatus(t('sshX11Failed'));
+  } else if (status === 'timeout') {
+    setStatus(t('sshX11Timeout'));
+  }
 });
 
 void listen<{ sessionId: string }>('pty:close', (event) => {
@@ -1661,7 +1843,10 @@ async function refreshSftp(): Promise<void> {
         if (entry.is_dir) { tab.sftpPath = entry.path; void refreshSftp(); }
         else void enqueueDownload(entry.path, entry.name, tab);
       };
-      li.oncontextmenu = (ev) => { ev.preventDefault(); void showSftpMenu(tab, entry); };
+      li.oncontextmenu = (ev) => {
+        ev.preventDefault();
+        void showSftpMenu(tab, entry, ev.clientX, ev.clientY);
+      };
       sftpListEl.appendChild(li);
     }
     sftpStatusEl.textContent = t('sftpCount', { n: entries.length });
@@ -1680,13 +1865,19 @@ function renderHiddenCount(hiddenCount: number): void {
     : '';
 }
 
-async function showSftpMenu(tab: Tab, entry: RemoteEntry): Promise<void> {
-  const action = await showPrompt('sftpMenuTitle', 'sftpMenuBody', '1', false, { name: entry.name });
+async function showSftpMenu(tab: Tab, entry: RemoteEntry, x: number, y: number): Promise<void> {
+  const action = await showContextMenu([
+    { id: 'download', label: t('menuDownload'), disabled: entry.is_dir },
+    { id: 'resume', label: t('menuDownloadResume'), disabled: entry.is_dir },
+    { separator: true },
+    { id: 'rename', label: t('menuRename') },
+    { id: 'delete', label: t('menuDelete'), danger: true },
+  ], x, y);
   // 弹窗期间标签可能已被关闭，此时不要再对已断开的会话发操作。
   if (!action || tab.closed) return;
-  if (action === '1' && !entry.is_dir) void enqueueDownload(entry.path, entry.name, tab);
-  else if (action === '2' && !entry.is_dir) void enqueueDownloadResume(entry.path, entry.name, tab);
-  else if (action === '3') {
+  if (action === 'download') void enqueueDownload(entry.path, entry.name, tab);
+  else if (action === 'resume') void enqueueDownloadResume(entry.path, entry.name, tab);
+  else if (action === 'rename') {
     const newName = await showPrompt('sftpRenameTitle', 'sftpRenamePrompt', entry.name);
     if (!newName || newName === entry.name) return;
     const slash = entry.path.lastIndexOf('/');
@@ -1701,7 +1892,7 @@ async function showSftpMenu(tab: Tab, entry: RemoteEntry): Promise<void> {
     } catch (e) {
       sftpStatusEl.textContent = t('sftpRenameFailed', { err: errText(e) });
     }
-  } else if (action === '4') {
+  } else if (action === 'delete') {
     if (!await showConfirm('sftpDeleteTitle', 'sftpDeleteConfirm', { name: entry.name })) return;
     try {
       await invoke('sftp_delete', { sessionId: tab.sessionId, path: entry.path, isDir: entry.is_dir });
@@ -1914,6 +2105,7 @@ async function showSessionManager(): Promise<void> {
               group: session.group, color: session.color,
               savePassword: false, password: null,
               protocol: session.protocol ?? 'ssh',
+              x11: session.x11 === true,
             }).catch(() => {});
             setStatus(t('sessPasswordCleared'));
             await showSessionManager();
@@ -2011,16 +2203,20 @@ async function connectSaved(session: SavedSession): Promise<void> {
   if (password === null) return;
   await new Promise((r) => setTimeout(r, 0));
   const dims = dimsForNewTab();
+  const x11 = session.x11 === true;
+  await prepareX11Backend(x11);
   try {
     const sessionId = await invoke<string>('ssh_connect', {
       host: session.host, port: session.port, user: session.user, password,
       cols: dims.cols, rows: dims.rows,
+      x11,
     });
     const newTab = createTab(sessionId, t('sshTabTitle', { user: session.user, host: session.host }), true);
     sshTabInfo.set(newTab.id, {
-      host: session.host, port: session.port, user: session.user,
+      host: session.host, port: session.port, user: session.user, x11,
     });
     setStatus(t('sshConnected', { user: session.user, host: session.host }));
+    await openX11AfterSsh(sessionId, x11);
   } catch (e) {
     setStatus(t('sshFailed', { err: errText(e) }));
   }
@@ -2093,88 +2289,148 @@ function parseTarget(input: string): { user: string; host: string; port: number 
   return { user, host, port };
 }
 
-/**
- * 弹出"新建 SSH 会话"表单。
- *
- * 和 quickConnect 的区别：quickConnect 解析 "user@host:port" 一行字符串，
- * 这里走独立的多字段表单，适合不熟悉格式的用户，也方便以后加字段。
- *
- * @param defaults 可选，用于从已有会话预填。
- */
-function sshNewDialog(defaults?: {
-  host?: string; port?: number; user?: string;
-}): void {
-  const modal = $('ssh-new-modal');
-  const hostInput = $<HTMLInputElement>('ssh-new-host');
-  const portInput = $<HTMLInputElement>('ssh-new-port');
-  const userInput = $<HTMLInputElement>('ssh-new-user');
-  const authSel = $<HTMLSelectElement>('ssh-new-auth');
-  const passwordRow = $('ssh-new-password-row');
-  const keyPathRow = $('ssh-new-key-path-row');
-  const passphraseRow = $('ssh-new-passphrase-row');
-  const passwordInput = $<HTMLInputElement>('ssh-new-password');
-  const keyPathInput = $<HTMLInputElement>('ssh-new-key-path');
-  const passphraseInput = $<HTMLInputElement>('ssh-new-passphrase');
-  const jumpInput = $<HTMLInputElement>('ssh-new-jump');
+/** 「新建会话」表单支持的协议。 */
+type SessionProtocol = 'ssh' | 'rdp' | 'vnc' | 'spice';
 
-  // 预填
-  hostInput.value = defaults?.host ?? '';
-  portInput.value = String(defaults?.port ?? 22);
-  userInput.value = defaults?.user ?? '';
+/** 各协议的默认端口。切换协议时，端口还停在旧默认值就自动跟着换。 */
+const PROTOCOL_PORTS: Record<SessionProtocol, number> = {
+  ssh: 22, rdp: 3389, vnc: 5900, spice: 5930,
+};
+
+/** 协议选择框的取值收敛成 `SessionProtocol`（DOM 里的值不受类型约束）。 */
+function currentProtocol(select: HTMLSelectElement): SessionProtocol {
+  return select.value as SessionProtocol;
+}
+
+/**
+ * 弹出「新建会话」表单：SSH / RDP / VNC / SPICE 共用一套字段，按协议显示隐藏。
+ *
+ * 字段差异：
+ * - 用户名：SSH 与 RDP 需要，VNC/SPICE 只有密码；
+ * - 认证方式、私钥、跳板机、X11 转发：只有 SSH 有；
+ * - 其余（主机/端口/密码）四种协议都一样。
+ *
+ * SSH 仍然走 `connectFromForm`，其余三种走各自的 `connectXxxSession`，
+ * 这样表单只负责收集参数，不重复连接逻辑。
+ */
+function newSessionDialog(protocol: SessionProtocol = 'ssh'): void {
+  const modal = $('new-session-modal');
+  const protocolSel = $<HTMLSelectElement>('ns-protocol');
+  const hostInput = $<HTMLInputElement>('ns-host');
+  const portInput = $<HTMLInputElement>('ns-port');
+  const userRow = $('ns-user-row');
+  const userInput = $<HTMLInputElement>('ns-user');
+  const authRow = $('ns-auth-row');
+  const authSel = $<HTMLSelectElement>('ns-auth');
+  const passwordRow = $('ns-password-row');
+  const passwordInput = $<HTMLInputElement>('ns-password');
+  const keyPathRow = $('ns-key-path-row');
+  const keyPathInput = $<HTMLInputElement>('ns-key-path');
+  const passphraseRow = $('ns-passphrase-row');
+  const passphraseInput = $<HTMLInputElement>('ns-passphrase');
+  const jumpRow = $('ns-jump-row');
+  const jumpInput = $<HTMLInputElement>('ns-jump');
+  const x11Row = $('ns-x11-row');
+  const x11Input = $<HTMLInputElement>('ns-x11');
+
+  protocolSel.value = protocol;
+  hostInput.value = '';
+  portInput.value = String(PROTOCOL_PORTS[protocol]);
+  userInput.value = '';
   passwordInput.value = '';
   keyPathInput.value = '';
   passphraseInput.value = '';
   jumpInput.value = '';
+  // X 服务在跑就默认勾上（和 SSH 会话的行为一致）
+  x11Input.checked = xserverRunning;
   authSel.value = 'password';
 
-  // 认证方式切换：密码行 vs 密钥行
-  const syncAuthRows = () => {
+  // 记录"上一次的协议默认端口"，用来判断用户有没有手改过端口框
+  let lastPort = PROTOCOL_PORTS[protocol];
+
+  /** 按当前协议 + 认证方式刷新可见字段。 */
+  const syncRows = () => {
+    const current = currentProtocol(protocolSel);
+    const isSsh = current === 'ssh';
     const isKey = authSel.value === 'key';
-    passwordRow.classList.toggle('hidden', isKey);
-    keyPathRow.classList.toggle('hidden', !isKey);
-    passphraseRow.classList.toggle('hidden', !isKey);
+
+    userRow.classList.toggle('hidden', !(isSsh || current === 'rdp'));
+    authRow.classList.toggle('hidden', !isSsh);
+    // 密钥认证时不显示密码框：两者只会用到一个
+    passwordRow.classList.toggle('hidden', isSsh && isKey);
+    keyPathRow.classList.toggle('hidden', !isSsh || !isKey);
+    passphraseRow.classList.toggle('hidden', !isSsh || !isKey);
+    jumpRow.classList.toggle('hidden', !isSsh);
+    x11Row.classList.toggle('hidden', !isSsh);
+
+    const nextPort = PROTOCOL_PORTS[current];
+    if (portInput.value === String(lastPort)) portInput.value = String(nextPort);
+    lastPort = nextPort;
   };
-  authSel.onchange = syncAuthRows;
-  syncAuthRows();
+  protocolSel.onchange = syncRows;
+  authSel.onchange = syncRows;
+  syncRows();
 
   const cleanup = () => {
     modal.classList.add('hidden');
-    $<HTMLButtonElement>('ssh-new-ok').onclick = null;
-    $<HTMLButtonElement>('ssh-new-cancel').onclick = null;
+    $<HTMLButtonElement>('ns-ok').onclick = null;
+    $<HTMLButtonElement>('ns-cancel').onclick = null;
+    protocolSel.onchange = null;
     authSel.onchange = null;
     modal.onkeydown = null;
   };
 
   const submit = async () => {
+    const current = currentProtocol(protocolSel);
     const host = hostInput.value.trim();
-    const port = parseInt(portInput.value, 10) || 22;
+    const port = parseInt(portInput.value, 10) || PROTOCOL_PORTS[current];
     const user = userInput.value.trim();
-    if (!host || !user) {
-      setStatus(t('sshFormatError'));
+    const password = passwordInput.value;
+
+    if (!host) { setStatus(t('nsNeedHost')); return; }
+    if ((current === 'ssh' || current === 'rdp') && !user) {
+      setStatus(t('nsNeedUser'));
       return;
     }
-    const opts = {
-      host, port, user,
-      auth: authSel.value,
-      password: passwordInput.value,
-      keyPath: keyPathInput.value.trim(),
-      passphrase: passphraseInput.value,
-      jumpRaw: jumpInput.value.trim(),
-    };
+
+    if (current === 'ssh') {
+      const auth = authSel.value;
+      if (auth === 'key' && !keyPathInput.value.trim()) { setStatus(t('sshKeyPathPrompt')); return; }
+      if (auth === 'password' && !password) { setStatus(t('sshPasswordPrompt')); return; }
+      cleanup();
+      await connectFromForm({
+        host, port, user,
+        auth,
+        password,
+        keyPath: keyPathInput.value.trim(),
+        passphrase: passphraseInput.value,
+        jumpRaw: jumpInput.value.trim(),
+        x11: x11Input.checked,
+      });
+      return;
+    }
+
     cleanup();
-    await connectFromForm(opts);
+    if (current === 'rdp') await connectRdpSession({ host, port, user, password });
+    else if (current === 'vnc') await connectVncSession({ host, port, password });
+    else await connectSpiceSession({ host, port, password });
   };
 
   modal.classList.remove('hidden');
   setTimeout(() => hostInput.focus(), 30);
 
-  $<HTMLButtonElement>('ssh-new-ok').onclick = () => void submit();
-  $<HTMLButtonElement>('ssh-new-cancel').onclick = cleanup;
+  $<HTMLButtonElement>('ns-ok').onclick = () => void submit();
+  $<HTMLButtonElement>('ns-cancel').onclick = cleanup;
 
   // Enter 提交；Esc 交给全局 closeTopModal
   modal.onkeydown = (e) => {
     if (e.key === 'Enter') { e.preventDefault(); void submit(); }
   };
+}
+
+/** SSH 入口：保留老名字，调用点（工具栏/菜单/工具）都不用改。 */
+function sshNewDialog(): void {
+  newSessionDialog('ssh');
 }
 
 /**
@@ -2192,11 +2448,13 @@ async function connectFromForm(opts: {
   keyPath: string;
   passphrase: string;
   jumpRaw: string;
+  x11: boolean;
 }): Promise<void> {
-  const { host, port, user, auth, password, keyPath, passphrase, jumpRaw } = opts;
+  const { host, port, user, auth, password, keyPath, passphrase, jumpRaw, x11 } = opts;
 
   await new Promise((r) => setTimeout(r, 0));
   const dims = dimsForNewTab();
+  await prepareX11Backend(x11);
 
   try {
     let sessionId: string;
@@ -2207,6 +2465,7 @@ async function connectFromForm(opts: {
         host, port, user, keyPath,
         passphrase: passphrase || null,
         cols: dims.cols, rows: dims.rows,
+        x11,
       });
     } else {
       if (!password) { setStatus(t('sshPasswordPrompt', { user, host })); return; }
@@ -2223,18 +2482,21 @@ async function connectFromForm(opts: {
           jumpHost: jump.host, jumpPort: jump.port, jumpUser: jump.user, jumpPassword,
           host, port, user, password,
           cols: dims.cols, rows: dims.rows,
+          x11,
         });
       } else {
         setStatus(t('sshConnecting', { user, host }));
         sessionId = await invoke<string>('ssh_connect', {
           host, port, user, password,
           cols: dims.cols, rows: dims.rows,
+          x11,
         });
       }
     }
     const newTab = createTab(sessionId, t('sshTabTitle', { user, host }), true);
-    sshTabInfo.set(newTab.id, { host, port, user });
+    sshTabInfo.set(newTab.id, { host, port, user, x11 });
     setStatus(t('sshConnected', { user, host }));
+    await openX11AfterSsh(sessionId, x11);
 
     // 自动保存会话到 sessions.json。
     // 用户从"新建 SSH 会话"表单连上后，不需要再手动保存一次。
@@ -2245,6 +2507,7 @@ async function connectFromForm(opts: {
         group: '', color: '',
         savePassword: false, password: null,
         protocol: 'ssh',
+        x11,
       });
       void showSessionManager();
     } catch (e) {
@@ -2266,11 +2529,13 @@ async function quickConnect(): Promise<void> {
 
   const method = $<HTMLSelectElement>('auth-method').value;
   const jumpRaw = $<HTMLInputElement>('jump-input').value.trim();
+  const x11 = $<HTMLInputElement>('quick-x11').checked;
 
   // 欢迎页要等连接成功、真正有标签页可显示时再隐藏；
   // 否则用户在密码框点取消后，会只剩一块空白的终端区。
   await new Promise((r) => setTimeout(r, 0));
   const dims = dimsForNewTab();
+  await prepareX11Backend(x11);
 
   try {
     let sessionId: string;
@@ -2282,6 +2547,7 @@ async function quickConnect(): Promise<void> {
       sessionId = await invoke<string>('ssh_connect_key', {
         host, port, user, keyPath, passphrase: passphrase || null,
         cols: dims.cols, rows: dims.rows,
+        x11,
       });
     } else {
       // 取消必须中止：以前写成 `|| ''`，点取消会拿空密码去连，
@@ -2300,6 +2566,7 @@ async function quickConnect(): Promise<void> {
           jumpHost: jump.host, jumpPort: jump.port, jumpUser: jump.user, jumpPassword,
           host, port, user, password,
           cols: dims.cols, rows: dims.rows,
+          x11,
         });
       } else {
         setStatus(t('sshConnecting', { user, host }));
@@ -2310,7 +2577,7 @@ async function quickConnect(): Promise<void> {
         let timedOut = false;
         let timer: number | undefined;
         const connecting = invoke<string>('ssh_connect', {
-          host, port, user, password, cols: dims.cols, rows: dims.rows,
+          host, port, user, password, cols: dims.cols, rows: dims.rows, x11,
         }).then((id) => {
           if (timedOut) void invoke('pty_close', { sessionId: id }).catch(() => {});
           return id;
@@ -2329,8 +2596,9 @@ async function quickConnect(): Promise<void> {
       }
     }
     const newTab = createTab(sessionId, t('sshTabTitle', { user, host }), true);
-    sshTabInfo.set(newTab.id, { host, port, user });
+    sshTabInfo.set(newTab.id, { host, port, user, x11 });
     setStatus(t('sshConnected', { user, host }));
+    await openX11AfterSsh(sessionId, x11);
   } catch (e) {
     setStatus(t('sshFailed', { err: errText(e) }));
     if (await showConfirm('sshRetryTitle', 'sshRetryBody')) void quickConnect();
@@ -2390,24 +2658,141 @@ async function toggleFullscreen(): Promise<void> {
   }
 }
 
+/** 用户对 X 后端的偏好：'internal'（默认，进程内）/ 'external'（VcXsrv、Xming）。 */
+const X11_BACKEND_KEY = 'x11Backend';
+
+/**
+ * 本地 X server 是否在运行。
+ *
+ * 新建会话时用它决定「启用 X11 转发」的默认值：服务开着就默认勾上，
+ * 否则用户按了"X 服务"却得到一个 DISPLAY 为空的 SSH 会话。
+ */
+let xserverRunning = false;
+
+/** 从后端刷新 {@link xserverRunning}。启动时和停止 X 服务后各调一次。 */
+async function refreshXserverRunning(): Promise<void> {
+  xserverRunning = !!(await invoke<string | null>('xserver_status').catch(() => null));
+}
+
 async function startXServer(): Promise<void> {
+  // 关掉 X 屏幕标签之前先记下当前 SSH 标签：开了 X 标签之后 currentTab() 就变了
+  const sshTab = currentTab();
+
+  // 屏幕尺寸按终端区域的实际大小建，画面才不会被拉伸
+  const rect = panesEl.getBoundingClientRect();
+  const width = Math.max(320, Math.round(rect.width) || 1280);
+  const height = Math.max(240, Math.round(rect.height) || 800);
+  const preferExternal = localStorage.getItem(X11_BACKEND_KEY) === 'external';
+
   let display: string;
   try {
     // 后端等待 X 协议握手完成后才返回，此时 DISPLAY 必然可用。
-    display = await invoke<string>('xserver_start');
+    display = await invoke<string>('xserver_start', { width, height, preferExternal });
   } catch (e) {
     setStatus(t('x11StartFailed', { err: errText(e) }));
     return;
   }
   setStatus(t('statusXserverStarted', { display }));
-  const tab = currentTab();
-  if (tab?.isSsh && await showConfirm('x11Title', 'x11SetDisplay')) {
+  xserverRunning = true;
+  // X 服务在跑就默认给新会话开转发：MobaXterm 就是这么"开箱即用"的。
+  // 用户仍然可以在连接前取消勾选。
+  const quickX11 = $<HTMLInputElement>('quick-x11');
+  if (quickX11) quickX11.checked = true;
+
+  // 内建服务端的画面要自己渲染；外部程序有自己的窗口，不用开标签
+  const backend = await invoke<string | null>('xserver_backend').catch(() => null);
+  if (backend === 'internal') {
+    await openX11Viewer();
+  } else if (backend === 'external') {
+    setStatus(t('x11ExternalHint'));
+  }
+
+  if (sshTab?.isSsh && await showConfirm('x11Title', 'x11SetDisplay')) {
     try {
-      await invoke('setup_x11', { sessionId: tab.sessionId });
-      setStatus(t('x11DisplaySet'));
+      const remoteDisplay = await invoke<string>('setup_x11', { sessionId: sshTab.sessionId });
+      setStatus(t('x11DisplaySet', { display: remoteDisplay }));
     } catch (e) {
       setStatus(t('x11SetFailed', { err: errText(e) }));
     }
+  }
+}
+
+/**
+ * 打开（或切回）内建 X server 的画面标签。
+ *
+ * 已经有标签时只切换过去：服务端和帧泵都还在，重新 attach 反而会让画面闪一下。
+ */
+async function openX11Viewer(): Promise<void> {
+  const existing = tabs.find((tab) => tab.remote?.type === 'x11');
+  if (existing) {
+    activeTab = tabs.indexOf(existing);
+    renderTabs();
+    setActivePanes();
+    saveOpenTabs();
+    return;
+  }
+
+  const tab = createRemoteTab('x11', t('x11TabTitle'), 'x11');
+  try {
+    await connectX11(tab.wrapper);
+  } catch (e) {
+    setStatus(t('x11ViewerFailed', { err: errText(e) }));
+  }
+}
+
+/** 关掉 X 屏幕标签（停服务时用）。没有这个标签时什么也不做。 */
+function closeX11ViewerTab(): void {
+  const tab = tabs.find((item) => item.remote?.type === 'x11');
+  if (tab) closeTab(tab);
+}
+
+/**
+ * SSH 连接启用 X11 转发后，自动把 X 画面接上。
+ *
+ * 内建后端才有画布可看；外部 VcXsrv/Xming 有自己的窗口，只提示一句。
+ */
+async function openX11AfterSsh(sessionId: string, x11: boolean): Promise<void> {
+  if (!x11) return;
+  // 结论由 ssh_connect 在返回前发出，但仍然等一小会儿：事件到前端的顺序
+  // 不保证排在 invoke 的 resolve 之前。
+  const deadline = Date.now() + 1000;
+  while (!x11Status.has(sessionId) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const outcome = x11Status.get(sessionId);
+  x11Status.delete(sessionId);
+  if (!outcome) return;
+  // sshd 没接住、兼容模式也没拿到 DISPLAY：远端不会有 X 画面，别开黑屏标签。
+  // 状态栏文案在事件监听里已经写好（含具体原因）。
+  if (outcome.status !== 'accepted' && !outcome.display) return;
+
+  const backend = await invoke<string | null>('xserver_backend').catch(() => null);
+  if (backend === 'internal') {
+    await openX11Viewer();
+  } else if (backend === 'external') {
+    setStatus(t('x11ExternalHint'));
+  }
+}
+
+/**
+ * SSH 勾选 X11 时，先按终端区域的尺寸和用户选择的后端把 X server 起好。
+ *
+ * 后端在 `ssh_connect` 里还会幂等地确认一次；这里先起是为了：
+ * 1. 屏幕尺寸贴合当前终端区域，而不是默认的 1280×800；
+ * 2. 尊重设置里选的「外部 X server」（VcXsrv / Xming）。
+ *
+ * 失败不阻断 SSH：连接流程会用默认后端再试一次。
+ */
+async function prepareX11Backend(x11: boolean): Promise<void> {
+  if (!x11) return;
+  const rect = panesEl.getBoundingClientRect();
+  const width = Math.max(320, Math.round(rect.width) || 1280);
+  const height = Math.max(240, Math.round(rect.height) || 800);
+  const preferExternal = localStorage.getItem(X11_BACKEND_KEY) === 'external';
+  try {
+    await invoke<string>('xserver_start', { width, height, preferExternal });
+  } catch (e) {
+    console.warn('[x11] 预启动 X server 失败，交给连接流程重试:', e);
   }
 }
 
@@ -2511,6 +2896,9 @@ function openSettings(): void {
 
   // 本地终端 tab
   void loadTerminalConfigIntoPanel();
+
+  // RDP tab
+  $<HTMLSelectElement>('set-rdp-security').value = rdpSecurityMode;
 
   // 默认显示「终端」tab
   switchSettingsTab('terminal');
@@ -2641,7 +3029,15 @@ async function saveSettings(): Promise<void> {
       tab.split.term.options.cursorBlink = cursorBlink;
     }
   }
-  if (currentSyncGroup() > 0 !== multiExec) toggleMultiExec();
+  if ((currentSyncGroup() > 0) !== multiExec) {
+    // 设置里勾上同样是在开启同步输入，一样要确认；用户拒绝就把勾还原，
+    // 否则界面会显示"已开启"而实际没开。
+    if (multiExec && !await confirmMultiExecOn()) {
+      $<HTMLInputElement>('set-multiexec').checked = false;
+    } else {
+      applyMultiExec(multiExec);
+    }
+  }
 
   // 主机密钥 tab
   const policy = $<HTMLSelectElement>('set-hostkey').value as HostKeyPolicy;
@@ -2659,6 +3055,11 @@ async function saveSettings(): Promise<void> {
     await invoke('terminal_save_config', { cfg: { program, args } })
       .catch((e) => setStatus(t('errUnknown', { err: errText(e) })));
   }
+
+  // RDP tab
+  const security = $<HTMLSelectElement>('set-rdp-security').value as RdpSecurityMode;
+  rdpSecurityMode = security === 'tls' ? 'tls' : 'auto';
+  localStorage.setItem(RDP_SECURITY_KEY, rdpSecurityMode);
 
   localStorage.setItem(FONT_KEY, String(fontSize));
   $('settings-modal').classList.add('hidden');
@@ -2730,6 +3131,8 @@ function switchLanguage(): void {
   // 已渲染的动态内容整体重绘
   renderTabs();
   renderTransferQueue();
+  // 菜单项文案是弹出时取的，切换语言后无法就地更新，直接关掉
+  closeContextMenu(null);
   if (openPrompt) {
     $('prompt-title').textContent = t(openPrompt.title);
     $('prompt-message').textContent = t(openPrompt.message, openPrompt.params);
@@ -2989,19 +3392,30 @@ async function runTool(tool: string): Promise<void> {
 }
 
 /** 打开内置 RDP 连接对话框 */
+/** RDP 入口：打开「新建会话」表单并预选 RDP。 */
 async function openRdpDialog(): Promise<void> {
-  const host = await showPrompt('rdpTitle', 'rdpHostPrompt');
-  if (!host) return;
+  newSessionDialog('rdp');
+}
 
-  const portStr = (await showPrompt('rdpTitle', 'rdpPortPrompt', '3389')) || '3389';
-  const port = parseInt(portStr, 10) || 3389;
+/** VNC 入口：打开「新建会话」表单并预选 VNC。 */
+async function openVncDialog(): Promise<void> {
+  newSessionDialog('vnc');
+}
 
-  const username = await showPrompt('rdpTitle', 'rdpUserPrompt');
-  if (!username) return;
+/** SPICE 入口：打开「新建会话」表单并预选 SPICE。 */
+async function openSpiceDialog(): Promise<void> {
+  newSessionDialog('spice');
+}
 
-  const password = await showPrompt('rdpTitle', 'rdpPasswordPrompt', '', true);
-  if (password === null) return;
-
+/**
+ * 连接 RDP 会话。
+ *
+ * 参数由「新建会话」表单收集；这里只负责建占位标签、发起连接、失败时清理。
+ */
+async function connectRdpSession(opts: {
+  host: string; port: number; user: string; password: string;
+}): Promise<void> {
+  const { host, port, user, password } = opts;
   setStatus(t('rdpConnecting', { host, port }));
 
   const placeholder = createRemoteTab('', t('rdpTabTitle', { host }), 'rdp');
@@ -3009,7 +3423,7 @@ async function openRdpDialog(): Promise<void> {
 
   try {
     const sessionId = await connectRemote(
-      'rdp', host, port, username, password, placeholder.wrapper,
+      'rdp', host, port, user, password, placeholder.wrapper,
     );
     placeholder.sessionId = sessionId;
     placeholder.remote = { sessionId, type: 'rdp' };
@@ -3029,17 +3443,11 @@ async function openRdpDialog(): Promise<void> {
   }
 }
 
-/** 打开内置 VNC 连接对话框 */
-async function openVncDialog(): Promise<void> {
-  const host = await showPrompt('vncTitle', 'vncHostPrompt');
-  if (!host) return;
-
-  const portStr = (await showPrompt('vncTitle', 'vncPortPrompt', '5900')) || '5900';
-  const port = parseInt(portStr, 10) || 5900;
-
-  const password = await showPrompt('vncTitle', 'vncPasswordPrompt', '', true);
-  if (password === null) return;
-
+/** 连接 VNC 会话（没有用户名，只有密码）。 */
+async function connectVncSession(opts: {
+  host: string; port: number; password: string;
+}): Promise<void> {
+  const { host, port, password } = opts;
   setStatus(t('vncConnecting', { host, port }));
 
   // 先建一个空的远程桌面标签，拿它的 wrapper 作为 canvas 容器
@@ -3047,9 +3455,7 @@ async function openVncDialog(): Promise<void> {
   remoteTabInfo.set(placeholder.id, { host, port, protocol: 'vnc' });
 
   try {
-    const sessionId = await connectRemote(
-      'vnc', host, port, '', password, placeholder.wrapper,
-    );
+    const sessionId = await connectRemote('vnc', host, port, '', password, placeholder.wrapper);
     // 把真实 sessionId 写回 tab，并让 remote 字段指向它
     placeholder.sessionId = sessionId;
     placeholder.remote = { sessionId, type: 'vnc' };
@@ -3071,25 +3477,18 @@ async function openVncDialog(): Promise<void> {
   }
 }
 
-async function openSpiceDialog(): Promise<void> {
-  const host = await showPrompt('spiceTitle', 'spiceHostPrompt');
-  if (!host) return;
-
-  const portStr = (await showPrompt('spiceTitle', 'spicePortPrompt', '5930')) || '5930';
-  const port = parseInt(portStr, 10) || 5930;
-
-  const password = await showPrompt('spiceTitle', 'spicePasswordPrompt', '', true);
-  if (password === null) return;
-
+/** 连接 SPICE 会话（没有用户名，只有 ticket 密码）。 */
+async function connectSpiceSession(opts: {
+  host: string; port: number; password: string;
+}): Promise<void> {
+  const { host, port, password } = opts;
   setStatus(t('spiceConnecting', { host, port }));
 
   const placeholder = createRemoteTab('', t('spiceTabTitle', { host }), 'spice');
   remoteTabInfo.set(placeholder.id, { host, port, protocol: 'spice' });
 
   try {
-    const sessionId = await connectRemote(
-      'spice', host, port, '', password, placeholder.wrapper,
-    );
+    const sessionId = await connectRemote('spice', host, port, '', password, placeholder.wrapper);
     placeholder.sessionId = sessionId;
     placeholder.remote = { sessionId, type: 'spice' };
 
@@ -3164,26 +3563,32 @@ panesEl.addEventListener('contextmenu', async (e) => {
   const target = tab.split && paneEl && tab.split.pane.contains(paneEl) ? tab.split.term : tab.term;
 
   const hasSelection = target.hasSelection();
-  const action = await showPrompt('termMenuTitle', 'termMenuBody', '', false, { hasSelection });
+  const action = await showContextMenu([
+    { id: 'copy', label: t('menuCopy'), disabled: !hasSelection },
+    { id: 'paste', label: t('menuPaste') },
+    { separator: true },
+    { id: 'clear', label: t('menuClear') },
+    { id: 'select-all', label: t('menuSelectAll') },
+  ], e.clientX, e.clientY);
   if (!action) return;
-  if (hasSelection && action === '1') {
+  if (action === 'copy') {
     try {
       await navigator.clipboard.writeText(target.getSelection());
       setStatus(t('statusCopyMenuCopied'));
     } catch (err) {
       setStatus(t('statusCopyFailed', { err: errText(err) }));
     }
-  } else if ((hasSelection && action === '2') || (!hasSelection && action === '1')) {
+  } else if (action === 'paste') {
     try {
       const text = await navigator.clipboard.readText();
       if (text) { sendInput(tab, text); setStatus(t('statusPasted')); }
     } catch (err) {
       setStatus(t('statusPasteFailed', { err: errText(err) }));
     }
-  } else if ((hasSelection && action === '3') || (!hasSelection && action === '2')) {
+  } else if (action === 'clear') {
     target.clear();
     setStatus(t('statusCleared'));
-  } else if ((hasSelection && action === '4') || (!hasSelection && action === '3')) {
+  } else if (action === 'select-all') {
     target.selectAll();
     setStatus(t('statusSelectedAll'));
   }
@@ -3213,7 +3618,7 @@ document.querySelectorAll<HTMLButtonElement>('.tool-btn').forEach((btn) => {
       case 'settings': openSettings(); break;
       case 'help': await openAbout(); break;
       case 'xserver': await startXServer(); break;
-      case 'multiexec': toggleMultiExec(); break;
+      case 'multiexec': await toggleMultiExec(); break;
       case 'batch': await openBatchCommand(); break;
       case 'tunneling': await openTunnelManager(); break;
       case 'browser': await openBrowserDialog(); break;
@@ -3237,7 +3642,7 @@ function closeTopModal(): void {
   if (!modal) return;
   // 模态框里的取消/关闭按钮就是"用户放弃"的语义，直接点它即可。
   const closer = modal.querySelector<HTMLButtonElement>(
-    '#prompt-cancel, #confirm-cancel, #alert-ok, #batch-cancel, #macro-cancel, #tunnel-close, #about-ok, #set-cancel, #xserver-cancel, #ai-config-cancel, #ssh-new-cancel',
+    '#prompt-cancel, #confirm-cancel, #alert-ok, #batch-cancel, #macro-cancel, #tunnel-close, #about-ok, #set-cancel, #xserver-cancel, #ai-config-cancel, #ns-cancel',
   );
   if (closer) closer.click();
   else modal.classList.add('hidden');
@@ -3251,6 +3656,9 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); closeTopModal(); }
     return;
   }
+  // 右键菜单打开时键盘属于菜单：方向键选、回车执行、Esc 关闭（见 showContextMenu）。
+  // 否则 Ctrl+W 之类的全局快捷键会在菜单还开着的时候把标签关掉。
+  if (closeOpenMenu) return;
   // 按住不放会连续触发，关闭标签之类的动作不该重复执行。
   if (e.repeat) return;
 
@@ -3313,6 +3721,13 @@ void listen<string>('menu:action', async (event) => {
     case 'term-new-local': await startLocalTerminal(); break;
     case 'term-new-ssh': sshNewDialog(); break;
     case 'term-close-tab': if (tab) closeTab(tab); break;
+    // 「会话 → 新建会话」子菜单：入口统一在这里，具体流程复用各自的实现
+    case 'sess-new-local': await startLocalTerminal(); break;
+    case 'sess-new-ssh': sshNewDialog(); break;
+    case 'sess-new-telnet': await openTelnet(); break;
+    case 'sess-new-rdp': await openRdpDialog(); break;
+    case 'sess-new-vnc': await openVncDialog(); break;
+    case 'sess-new-spice': await openSpiceDialog(); break;
     case 'sess-save': await saveCurrentSession(); break;
     case 'sess-library': await showSessionManager(); break;
     case 'sess-import-putty':
@@ -3355,8 +3770,13 @@ void listen<string>('menu:action', async (event) => {
     case 'x-start': await startXServer(); break;
     case 'x-stop':
       await invoke('xserver_stop')
-        .then(() => setStatus(t('statusXserverStopped')))
+        .then(() => {
+          xserverRunning = false;
+          setStatus(t('statusXserverStopped'));
+        })
         .catch((e) => setStatus(errText(e)));
+      // 服务端没了，画面标签留着只会是一张死图；一并关掉
+      closeX11ViewerTab();
       break;
     case 'tools-ssh': sshNewDialog(); break;
     case 'tools-sftp': await runTool('sftp'); break;
@@ -3454,6 +3874,7 @@ async function saveCurrentSession(): Promise<void> {
       host: info.host, port: info.port, user: info.user,
       group, color, savePassword, password,
       protocol: 'ssh',
+      x11: info.x11,
     });
     await showSessionManager();
     setStatus(savePassword ? t('sessPasswordSaved') : t('sessSaved'));
@@ -4377,6 +4798,11 @@ showWelcome();
 
 void showSessionManager();
 void refreshTunnelList();
+// X 服务可能还在跑（上次没停）或已被停掉：勾选框默认值要跟实际状态一致
+void refreshXserverRunning().then(() => {
+  const quickX11 = $<HTMLInputElement>('quick-x11');
+  if (quickX11 && xserverRunning) quickX11.checked = true;
+});
 
 // 上次退出时留下的 SSH 标签只提示，不自动重连（需要密码）
 try {

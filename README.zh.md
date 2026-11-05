@@ -67,6 +67,7 @@
 - **端口转发**：`127.0.0.1:本地端口 → 远端主机:端口`，可列出与删除（删除会真正停掉监听任务）。
 - **Ping**：调用系统 `ping` 并提取汇总行。
 - **X11 转发**：启动 VcXsrv 并给当前 SSH 会话设置 `DISPLAY`。
+- **内置 X server（开发中）**：正在用 Rust 自研进程内 X11 服务端，用来取代对外部 VcXsrv / Xming 的依赖（不占 TCP 端口、不需要 `-ac`，直接由 SSH 的 `x11` 通道喂数据）。设计与里程碑见 [`docs/x11-server.md`](docs/x11-server.md)；在达到可用之前，外部 X server 仍是默认方案。
 - **包检查**：检测 VcXsrv / Xming / PuTTY / PowerShell 是否安装及版本号。
 - **RDP / VNC**：不内置客户端，走系统 `mstsc` 或打开 TightVNC 下载页。
 
@@ -114,10 +115,31 @@ npm run dev
 ### 生产构建
 
 ```bash
-npm run tauri build
+npm run build:release
 ```
 
 产物：`src-tauri/target/release/bundle/`。`beforeBuildCommand` 会先执行 `npm run build`（类型检查 + Vite 打包到 `dist/`）。
+
+`build:release` 只是 `npm run tauri build` 的一层壳：调用 Tauri CLI 之前先把 `TEMP`/`TMP` 指到项目内的 `.build-tmp/`，用来规避下面这个 `LNK1104`。多余参数会原样转给 tauri，例如 `npm run build:release -- --bundles msi`。想直接跑 `npm run tauri build` 也可以。
+
+#### 构建报 `LNK1104: 无法打开文件 ...\Temp\lnk{...}.tmp`
+
+MSVC 的 `lib.exe` / `link.exe` 会在 `%TEMP%` 里创建 `lnk{GUID}.tmp` 这类临时文件。当系统盘的临时目录几乎写满，或被第三方安全软件的文件监控拦截时，工具建不出这个文件，构建会以退出码 `1104` 中断。报错会落在当时第一个归档 C 目标文件的依赖上（本项目在把 SSH 加密后端切成 `ring` 之前，落在 `aws-lc-sys`）：
+
+```
+LINK : fatal error LNK1104: 无法打开文件"C:\Users\<user>\AppData\Local\Temp\lnk{...}.tmp"
+error occurred in cc-rs: command did not execute successfully (status code exit code: 1104): "...\lib.exe" "-out:...libaws_lc_0_45_0_crypto.a" ...
+```
+
+这是环境问题，不是代码问题。`npm run build:release` 已经处理了；如果手工构建，自己设一下临时目录：
+
+```powershell
+New-Item -ItemType Directory -Force D:\build-tmp | Out-Null
+$env:TEMP = 'D:\build-tmp'; $env:TMP = 'D:\build-tmp'
+npm run tauri build
+```
+
+想彻底避免复发：在杀毒软件（360、电脑管家等）里把 `%USERPROFILE%\.cargo`、`src-tauri\target`、上面这个临时目录和 VS Build Tools 目录加入白名单，并清理系统盘空间（MSVC 归档/链接需要数 GB 临时空间）。
 
 ### 常用脚本
 
@@ -127,8 +149,9 @@ npm run tauri build
 | `npm run typecheck` | `tsc --noEmit` 类型检查 |
 | `npm run check:i18n` | 校验中英词条是否对齐、引用是否完整 |
 | `npm run build` | 类型检查 + 打包前端到 `dist/` |
+| `npm run build:release` | 生产构建（自动设置 `TEMP`/`TMP` 后调 `tauri build`） |
 | `npm run tauri dev` | 开发模式（前端 + Rust） |
-| `npm run tauri build` | 出安装包 |
+| `npm run tauri build` | 出安装包（原始 Tauri CLI） |
 
 ### 只校验 Rust
 
@@ -170,7 +193,7 @@ $env:CARGO_TARGET_DIR = "$env:TEMP\rustterm-target"; cargo test --lib
 
 打开模态框时，以上快捷键**不会**穿透到主界面——键盘归属当前对话框。
 
-**终端内右键**打开操作菜单：复制 / 粘贴 / 清屏 / 全选（按鼠标所在窗格生效，分屏时不会错对象）。
+**右键**直接弹出可点菜单，不再要求手动输入编号：终端内为复制 / 粘贴 / 清屏 / 全选（按鼠标所在窗格生效，分屏时不会错对象），标签页、SFTP 列表、本地文件列表各有自己的菜单。当前不适用的项会置灰，菜单也支持 `↑` / `↓` / `Enter` / `Esc` 操作。
 
 ---
 
@@ -187,7 +210,10 @@ $env:CARGO_TARGET_DIR = "$env:TEMP\rustterm-target"; cargo test --lib
 ├── vite.config.ts
 ├── icon.png
 ├── vcxsrv-*.installer.exe     VcXsrv 安装包（可选组件，不会打进应用；有意提交，见下）
+├── docs
+│   └── x11-server.md          自研进程内 X server：设计、里程碑与风险
 ├── scripts
+│   ├── build-release.mjs      生产构建入口（`npm run build:release`）：设置 TEMP/TMP 后调 tauri build
 │   ├── check-i18n.mjs         中英词条对齐 + 引用完整性校验
 │   └── verify-tab-logic.mjs   标签增删的下标运算回归验证
 ├── src

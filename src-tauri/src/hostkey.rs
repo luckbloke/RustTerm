@@ -6,11 +6,17 @@
 //! 只使用 russh 提供的 `_path` 系列函数：默认版本会自己去读 `$HOME`，
 //! 在服务账户等环境下取不到，行为不可预测。
 
+use russh::client::{ChannelOpenHandle, Msg, Session};
 use russh::keys::known_hosts::learn_known_hosts_path;
 use russh::keys::{check_known_hosts_path, PublicKey};
+use russh::{Channel, ChannelOpenFailure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// 服务端反向打开的 X11 通道（SSH `x11` 通道）。
+pub type X11Channel = Channel<Msg>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -121,6 +127,12 @@ pub struct HostKeyChecker {
     port: u16,
     /// 拒绝原因。`check_server_key` 只能返回 bool，原因经这里传给调用方。
     failure: Arc<Mutex<Option<String>>>,
+    /// 启用 SSH X11 转发时，服务端打开的 `x11` 通道从这里交给 X server。
+    x11_sink: Option<mpsc::UnboundedSender<X11Channel>>,
+    /// 兼容模式：`tcpip_forward` 建立反向端口后，服务端把每条远端连接
+    /// 反向打开成 `forwarded-tcpip` 通道。它承载的同样是 X11 协议字节流，
+    /// 所以和 `x11` 通道走同一个去处。
+    forward_sink: Option<mpsc::UnboundedSender<X11Channel>>,
 }
 
 impl HostKeyChecker {
@@ -130,7 +142,20 @@ impl HostKeyChecker {
             host: host.to_string(),
             port,
             failure: Arc::new(Mutex::new(None)),
+            x11_sink: None,
+            forward_sink: None,
         }
+    }
+
+    /// 让该连接接受服务端反向打开的 X11 通道（`x11` 与 `forwarded-tcpip`）。
+    ///
+    /// 两种通道承载的都是 X11 协议字节流，交给同一个接收端：
+    /// `x11` 是 sshd 自己的转发，`forwarded-tcpip` 是兼容模式下我们
+    /// `tcpip_forward` 出来的反向端口。
+    pub fn with_x11_sink(mut self, sink: mpsc::UnboundedSender<X11Channel>) -> Self {
+        self.forward_sink = Some(sink.clone());
+        self.x11_sink = Some(sink);
+        self
     }
 
     /// 供调用方在 `connect` 失败后取出具体原因。
@@ -159,6 +184,62 @@ impl russh::client::Handler for HostKeyChecker {
         key: &PublicKey,
     ) -> Result<bool, Self::Error> {
         Ok(self.accept(key))
+    }
+
+    /// 远端 X 客户端连到 sshd 时，sshd 会反向打开一条 `x11` 通道。
+    /// 接受后把通道交给 X server；没有启用转发的连接直接拒绝。
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: X11Channel,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match self.x11_sink.as_ref() {
+            Some(sink) => {
+                reply.accept().await;
+                if sink.send(channel).is_err() {
+                    eprintln!("[ssh] X11 通道接收端已关闭，丢弃本次连接");
+                }
+            }
+            None => {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// 兼容模式：`tcpip_forward` 出来的远端端口被连接时，sshd 反向打开
+    /// `forwarded-tcpip` 通道。字节流同样是 X11 协议，交给同一个 X server。
+    ///
+    /// 没有启用转发时拒绝：这些通道等价于把本机 X server 暴露给远端。
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: X11Channel,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match self.forward_sink.as_ref() {
+            Some(sink) => {
+                reply.accept().await;
+                if sink.send(channel).is_err() {
+                    eprintln!("[ssh] 反向转发通道接收端已关闭，丢弃本次连接");
+                }
+            }
+            None => {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            }
+        }
+        Ok(())
     }
 }
 

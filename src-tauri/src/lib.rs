@@ -9,12 +9,16 @@ mod vnc;
 mod rdp;
 mod spice;
 mod xserver;
+// 自研进程内 X server（设计见 docs/x11-server.md）。M0 只有握手与请求骨架，
+// 还没接到 UI 上，所以先关掉 dead_code 提示；M7 接 SSH 通道后去掉。
+#[allow(dead_code)]
+mod xsrv;
 mod ai;
 mod storage;
 mod rdp_clipboard;
 mod terminal_config;
 
-use hostkey::HostKeyPolicy;
+use hostkey::{HostKeyPolicy, X11Channel};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,6 +30,7 @@ use std::os::windows::process::CommandExt;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, LogicalPosition, LogicalSize, WebviewUrl, WebviewWindowBuilder};
 use tauri::Url;
+use tokio::sync::mpsc;
 
 #[tauri::command]
 async fn ai_chat(
@@ -290,6 +295,7 @@ async fn rdp_connect(
     color_depth: Option<u8>,
     certificate_policy: Option<String>,
     clipboard_mode: Option<String>,
+    security_mode: Option<String>,
     frame_channel: Channel<InvokeResponseBody>,
 ) -> Result<String, String> {
     let id = format!("rdp-{}", uuid_like());
@@ -309,6 +315,7 @@ async fn rdp_connect(
         color_depth.unwrap_or(32),
         certificate_policy.unwrap_or_else(|| "prompt".to_string()),
         clipboard_mode.unwrap_or_else(|| "text-and-files".to_string()),
+        security_mode.unwrap_or_else(|| "auto".to_string()),
         frame_channel,
         state.rdp_pending_certificates.clone(),
     )
@@ -538,7 +545,116 @@ async fn spice_close(
         .map_err(|e| e.to_string())
 }
 
-pub struct XServerState(pub StdMutex<Option<xserver::XServer>>);
+/// X 服务的实际后端。
+///
+/// 两种后端对外暴露同一个契约：拿到一个能连的 display，`setup_x11` 负责把它写进
+/// 远端 shell。区别在实现——外部是 VcXsrv/Xming 进程（依赖用户预装、只能靠 TCP
+/// 端口），内建是 `xsrv`（进程内、画面直接进 canvas、能收键盘鼠标）。
+pub enum XBackend {
+    External(xserver::XServer),
+    Internal(Arc<xsrv::HostServer>),
+}
+
+impl XBackend {
+    fn display(&self) -> u32 {
+        match self {
+            Self::External(server) => server.display,
+            Self::Internal(server) => server.display,
+        }
+    }
+
+    fn display_name(&self) -> String {
+        match self {
+            Self::External(server) => xserver::display_name(server.display),
+            Self::Internal(server) => server.display_name(),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::External(_) => "external",
+            Self::Internal(_) => "internal",
+        }
+    }
+}
+
+pub struct XServerState(pub StdMutex<Option<XBackend>>);
+
+/// SSH X11 通道的去向。
+enum X11Route {
+    /// 进程内 X server：通道字节流直接交给 `xsrv`。
+    Internal(Arc<xsrv::HostServer>),
+    /// 外部 X server：通道字节流转发到它监听的 TCP 端口。
+    External(u16),
+}
+
+/// 读取当前后端的通道路由。未启动时返回 `None`。
+fn x11_route(state: &XServerState) -> Option<X11Route> {
+    let guard = state.0.lock().unwrap();
+    match guard.as_ref() {
+        Some(XBackend::Internal(server)) => Some(X11Route::Internal(Arc::clone(server))),
+        Some(XBackend::External(server)) => {
+            Some(X11Route::External(xserver::x11_port(server.display)))
+        }
+        None => None,
+    }
+}
+
+/// SSH 连接启用 X11 时，先把 X server 起好并算出路由。
+async fn prepare_x11_for_ssh(
+    state: &XServerState,
+    x11: bool,
+) -> Result<Option<X11Route>, String> {
+    if !x11 {
+        return Ok(None);
+    }
+    ensure_xserver(state, None, None, None).await?;
+    x11_route(state)
+        .map(Some)
+        .ok_or_else(|| "xserver-not-running".to_string())
+}
+
+/// 把 SSH 收到的 X11 通道接到 X server 上。
+fn attach_x11_route(route: Option<X11Route>, handle: &mut ssh::SshHandle) {
+    let Some(route) = route else { return };
+    let Some(rx) = handle.take_x11_channels() else { return };
+    spawn_x11_router(rx, route);
+}
+
+/// 持续消费 SSH 的 X11 通道。
+///
+/// 每条通道是一次独立的 X11 客户端连接：内建后端按连接分配资源 ID 区间，
+/// 外部后端原样转发字节流。通道关闭时任务自然结束。
+fn spawn_x11_router(mut rx: mpsc::UnboundedReceiver<X11Channel>, route: X11Route) {
+    tokio::spawn(async move {
+        while let Some(channel) = rx.recv().await {
+            match &route {
+                X11Route::Internal(server) => {
+                    let index = server.next_client_index();
+                    server.serve_channel(channel.into_stream(), index);
+                }
+                X11Route::External(port) => {
+                    let port = *port;
+                    tokio::spawn(async move {
+                        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                            Ok(mut socket) => {
+                                let mut stream = channel.into_stream();
+                                if let Err(e) =
+                                    tokio::io::copy_bidirectional(&mut stream, &mut socket).await
+                                {
+                                    eprintln!("[x11] 转发到外部 X server 失败：{e}");
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[x11] 连接外部 X server 127.0.0.1:{port} 失败：{e}");
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TunnelRecord {
@@ -611,12 +727,17 @@ fn pty_close(state: tauri::State<AppState>, session_id: String) -> Result<(), St
 #[tauri::command]
 async fn ssh_connect(
     app: tauri::AppHandle, state: tauri::State<'_, AppState>,
+    xstate: tauri::State<'_, XServerState>,
     host: String, port: u16, user: String, password: String, cols: u16, rows: u16,
+    x11: Option<bool>,
 ) -> Result<String, String> {
+    let x11 = x11.unwrap_or(false);
+    let route = prepare_x11_for_ssh(&xstate, x11).await?;
     let id = format!("ssh-{}", uuid_like());
     let policy = *state.host_key_policy.lock().unwrap();
-    let handle = ssh::connect(app.clone(), id.clone(), policy, &host, port, &user, &password, cols, rows)
+    let mut handle = ssh::connect(app.clone(), id.clone(), policy, &host, port, &user, &password, cols, rows, x11)
         .await.map_err(|e| e.to_string())?;
+    attach_x11_route(route, &mut handle);
     state.ssh_sessions.lock().unwrap().insert(id.clone(), handle);
     Ok(id)
 }
@@ -624,13 +745,18 @@ async fn ssh_connect(
 #[tauri::command]
 async fn ssh_connect_key(
     app: tauri::AppHandle, state: tauri::State<'_, AppState>,
+    xstate: tauri::State<'_, XServerState>,
     host: String, port: u16, user: String,
     key_path: String, passphrase: Option<String>, cols: u16, rows: u16,
+    x11: Option<bool>,
 ) -> Result<String, String> {
+    let x11 = x11.unwrap_or(false);
+    let route = prepare_x11_for_ssh(&xstate, x11).await?;
     let id = format!("ssh-{}", uuid_like());
     let policy = *state.host_key_policy.lock().unwrap();
-    let handle = ssh::connect_key(app.clone(), id.clone(), policy, &host, port, &user, &key_path, passphrase.as_deref(), cols, rows)
+    let mut handle = ssh::connect_key(app.clone(), id.clone(), policy, &host, port, &user, &key_path, passphrase.as_deref(), cols, rows, x11)
         .await.map_err(|e| e.to_string())?;
+    attach_x11_route(route, &mut handle);
     state.ssh_sessions.lock().unwrap().insert(id.clone(), handle);
     Ok(id)
 }
@@ -638,18 +764,23 @@ async fn ssh_connect_key(
 #[tauri::command]
 async fn ssh_connect_jump(
     app: tauri::AppHandle, state: tauri::State<'_, AppState>,
+    xstate: tauri::State<'_, XServerState>,
     jump_host: String, jump_port: u16, jump_user: String, jump_password: String,
     host: String, port: u16, user: String, password: String,
     cols: u16, rows: u16,
+    x11: Option<bool>,
 ) -> Result<String, String> {
+    let x11 = x11.unwrap_or(false);
+    let route = prepare_x11_for_ssh(&xstate, x11).await?;
     let id = format!("ssh-{}", uuid_like());
     let policy = *state.host_key_policy.lock().unwrap();
-    let handle = ssh::connect_jump(
+    let mut handle = ssh::connect_jump(
         app.clone(), id.clone(), policy,
         &jump_host, jump_port, &jump_user, &jump_password,
         &host, port, &user, &password,
-        cols, rows,
+        cols, rows, x11,
     ).await.map_err(|e| e.to_string())?;
+    attach_x11_route(route, &mut handle);
     state.ssh_sessions.lock().unwrap().insert(id.clone(), handle);
     Ok(id)
 }
@@ -1165,28 +1296,59 @@ fn browser_read_text(
     Ok(map.get(&label).cloned().unwrap_or_default())
 }
 
-/// 给 SSH 会话的远程 shell 写入本地 X server 的 DISPLAY。
+/// 给 SSH 会话的远程 shell 写入可用的 DISPLAY，返回实际写入的值。
 ///
-/// DISPLAY 必须取自已就绪的本地 X server 实例，而不是写死 `:1`：
-/// 若 :1 端口被占用，xserver 实际会监听更高的 display，写死值会让 X 应用静默连不上。
+/// 主路径是**反向端口转发**：远端 loopback 上的一个空闲端口经 SSH 转回本机
+/// X server，再写 `DISPLAY=localhost:<port-6000>.0`。这条路不依赖 sshd 的
+/// `X11Forwarding`/`xauth`，对真实远程主机也成立（反过来，直接写
+/// `127.0.0.1:N.0` 指向的是**远端自己的 loopback**，只有 WSL / 本机这类
+/// "客户端与远端同机"的场景才碰巧能用）。
+///
+/// 会话没有启用 X11 转发时（反向通道没有去处），退回 `127.0.0.1:N.0`。
 #[tauri::command]
-fn setup_x11(
+async fn setup_x11(
     state: tauri::State<'_, AppState>,
     xstate: tauri::State<'_, XServerState>,
     session_id: String,
-) -> Result<(), String> {
-    let display = xstate
+) -> Result<String, String> {
+    let local = xstate
         .0
         .lock()
         .unwrap()
         .as_ref()
-        .map(|s| xserver::display_name(s.display))
+        .map(|backend| backend.display_name())
         .ok_or("xserver-not-running")?;
-    // 先把 MutexGuard 绑到变量，否则 .get() 借用的临时值在语句结束就被 drop。
+
+    // 取值后立刻释放 std Mutex：下面要对 client 做 await，不能跨 await 持锁。
+    let (client, x11_forwarding) = {
+        let binding = state.ssh_sessions.lock().unwrap();
+        let h = binding.get(&session_id).ok_or("session-not-found")?;
+        (h.client.clone(), h.x11_forwarding)
+    };
+
+    let display = if x11_forwarding {
+        // port=0：由远端挑一个空闲端口并回传，避免撞上远端已占用的 6000+N。
+        // 服务端不回这条全局请求时不能把用户卡住。
+        let asked = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.tcpip_forward("127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| "x11-forward-failed:timeout".to_string())?
+        .map_err(|e| format!("x11-forward-failed:{e}"))?;
+        if !(6001..=65535).contains(&asked) {
+            return Err(format!("x11-forward-failed:bad-port:{asked}"));
+        }
+        format!("localhost:{}.0", asked - 6000)
+    } else {
+        local
+    };
+
     let binding = state.ssh_sessions.lock().unwrap();
     let h = binding.get(&session_id).ok_or("session-not-found")?;
     h.write(format!("export DISPLAY={display}\n").as_bytes())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(display)
 }
 
 // ---------- SFTP ----------
@@ -1337,6 +1499,9 @@ pub struct SavedSession {
     /// 'ssh' | 'vnc' | 'rdp'，缺省 'ssh'（兼容旧存档）
     #[serde(default = "default_protocol")]
     pub protocol: String,
+    /// 该 SSH 会话是否默认启用 X11 转发。旧存档缺省 false。
+    #[serde(default)]
+    pub x11: bool,
 }
 
 fn default_protocol() -> String {
@@ -1368,8 +1533,10 @@ fn save_session_full(
     host: String, port: u16, user: String, group: String, color: String,
     save_password: bool, password: Option<String>,
     protocol: Option<String>,
+    x11: Option<bool>,
 ) -> Result<(), String> {
     let protocol = protocol.unwrap_or_else(|| "ssh".to_string());
+    let x11 = x11.unwrap_or(false);
 
     // SSH 的 name 是 user@host；VNC/RDP 没有 user，用 host:port
     let name = if protocol == "ssh" {
@@ -1415,9 +1582,10 @@ fn save_session_full(
             existing.color = color;
             existing.save_password = save_password;
             existing.name = name;
+            existing.x11 = x11;
         }
         None => list.push(SavedSession {
-            name, host, port, user, group, color, save_password, protocol,
+            name, host, port, user, group, color, save_password, protocol, x11,
         }),
     }
 
@@ -1501,6 +1669,7 @@ fn import_putty_sessions() -> Result<Vec<SavedSession>, String> {
                             color: String::new(),
                             save_password: false,
                             protocol: "ssh".to_string(),
+                            x11: false,
                         });
                     }
                 }
@@ -1544,32 +1713,90 @@ fn import_sessions(path: String) -> Result<usize, String> {
 /// 启动本地 X server，成功后返回 DISPLAY（如 `127.0.0.1:1.0`）。
 ///
 /// 幂等：已在运行时直接返回当前 display，前端可安全重复调用。
+///
+/// 后端选择：默认起**进程内**服务端（`xsrv`），这样画面能直接进 canvas、
+/// 键鼠能回灌；只有在用户显式选了外部程序、或者内建启动失败时才回退到
+/// VcXsrv / Xming。回退是必须的——内建服务端还在补扩展，某些 toolkit
+/// 起不来，不能让用户从"能用但看不到"变成"完全不能用"。
 #[tauri::command]
-async fn xserver_start(state: tauri::State<'_, XServerState>) -> Result<String, String> {
+async fn xserver_start(
+    state: tauri::State<'_, XServerState>,
+    width: Option<u16>,
+    height: Option<u16>,
+    prefer_external: Option<bool>,
+) -> Result<String, String> {
+    ensure_xserver(&state, width, height, prefer_external).await?;
+    state
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|backend| backend.display_name())
+        .ok_or_else(|| "xserver-not-running".to_string())
+}
+
+/// 确保 X server 正在运行（幂等）。
+///
+/// 抽出来是因为 SSH X11 转发也需要在连接前把服务端起好：
+/// `xserver_start` 是前端按钮用的入口，`ssh_connect*` 走同一套启动逻辑。
+///
+/// 后端选择：默认起**进程内**服务端（`xsrv`），这样画面能直接进 canvas、
+/// 键鼠能回灌；只有在用户显式选了外部程序、或者内建启动失败时才回退到
+/// VcXsrv / Xming。回退是必须的——内建服务端还在补扩展，某些 toolkit
+/// 起不来，不能让用户从"能用但看不到"变成"完全不能用"。
+async fn ensure_xserver(
+    state: &XServerState,
+    width: Option<u16>,
+    height: Option<u16>,
+    prefer_external: Option<bool>,
+) -> Result<(), String> {
     // 幂等：已在跑直接返回。{} 块让 MutexGuard 在 await 前释放。
     {
         let guard = state.0.lock().unwrap();
-        if let Some(srv) = guard.as_ref() {
-            eprintln!("[xserver] 已在运行，display :{}", srv.display);
-            return Ok(xserver::display_name(srv.display));
+        if let Some(backend) = guard.as_ref() {
+            eprintln!("[xserver] 已在运行（{}），display :{}", backend.kind(), backend.display());
+            return Ok(());
         }
     }
 
-    // 启动新的。这一步可能耗时数秒，不能持有 std Mutex（会卡死其它命令）。
-    let server = xserver::start().await?;
-    let name = xserver::display_name(server.display);
-    eprintln!("[xserver] 启动完成，display :{}", server.display);
-
-    // 赋值前再检查一次：如果并发调用已经启动了一个，就丢弃这次的
-    let mut guard = state.0.lock().unwrap();
-    if let Some(srv) = guard.as_ref() {
-        // 已经有别的实例在跑，把这次启动的 drop 掉（Drop 会 kill 它的进程）
-        eprintln!("[xserver] 并发启动，丢弃本次 display :{}", server.display);
-        drop(server);
-        return Ok(xserver::display_name(srv.display));
+    // 1) 内建服务端。屏幕尺寸跟前端画布走，避免缩放糊成一片。
+    if prefer_external != Some(true) {
+        let screen_width = width.unwrap_or(1280).max(320);
+        let screen_height = height.unwrap_or(800).max(240);
+        match xsrv::HostServer::start(screen_width, screen_height).await {
+            Ok(server) => {
+                let display = server.display;
+                let server = Arc::new(server);
+                // 赋值前再检查一次：并发调用可能已经抢先起了一个
+                let mut guard = state.0.lock().unwrap();
+                if guard.is_some() {
+                    drop(guard);
+                    server.shutdown();
+                    return Ok(());
+                }
+                *guard = Some(XBackend::Internal(server));
+                eprintln!("[xserver] 内建服务端就绪，display :{display}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[xserver] 内建服务端启动失败，回退外部程序：{e}");
+            }
+        }
     }
-    *guard = Some(server);
-    Ok(name)
+
+    // 2) 外部 VcXsrv / Xming。这一步可能耗时数秒，不能持有 std Mutex。
+    let server = xserver::start().await?;
+    eprintln!("[xserver] 外部程序启动完成，display :{}", server.display);
+
+    let mut guard = state.0.lock().unwrap();
+    if guard.is_some() {
+        eprintln!("[xserver] 并发启动，丢弃本次 display :{}", server.display);
+        drop(guard);
+        drop(server); // Drop 会 kill 进程树
+        return Ok(());
+    }
+    *guard = Some(XBackend::External(server));
+    Ok(())
 }
 
 /// 当前运行中的 X server 的 DISPLAY；未运行返回 `None`。
@@ -1580,7 +1807,21 @@ fn xserver_status(state: tauri::State<XServerState>) -> Option<String> {
         .lock()
         .unwrap()
         .as_ref()
-        .map(|s| xserver::display_name(s.display))
+        .map(|backend| backend.display_name())
+}
+
+/// 当前后端类型：`internal` / `external`；未运行为 `None`。
+///
+/// 前端用它决定"要不要开一个画布标签"——外部程序有自己的窗口，
+/// 再做一块画布只会多一块黑屏。
+#[tauri::command]
+fn xserver_backend(state: tauri::State<XServerState>) -> Option<String> {
+    state
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|backend| backend.kind().to_string())
 }
 
 /// 读取当前 X server 配置。
@@ -1597,10 +1838,61 @@ fn xserver_save_config(list: Vec<xserver::XServerConfig>) -> Result<(), String> 
 
 #[tauri::command]
 fn xserver_stop(state: tauri::State<'_, XServerState>) -> Result<(), String> {
-    if let Some(mut server) = state.0.lock().unwrap().take() {
-        server.stop();
+    // 必须先把后端从 Mutex 里取出来：内建服务端的 stop 是 async，
+    // 持有 std MutexGuard 跨 await 会阻塞其它所有命令。
+    let backend = state.0.lock().unwrap().take();
+    match backend {
+        Some(XBackend::External(mut server)) => server.stop(),
+        Some(XBackend::Internal(server)) => server.shutdown(),
+        None => {}
     }
     Ok(())
+}
+
+// ---------- 内建 X server 的显示与输入 ----------
+
+/// 取出内建后端。外部后端没有画布，直接报错让前端提示。
+fn internal_backend(
+    state: &tauri::State<'_, XServerState>,
+) -> Result<Arc<xsrv::HostServer>, String> {
+    let guard = state.0.lock().unwrap();
+    match guard.as_ref() {
+        Some(XBackend::Internal(server)) => Ok(Arc::clone(server)),
+        Some(XBackend::External(_)) => Err("xserver-external-backend".into()),
+        None => Err("xserver-not-running".into()),
+    }
+}
+
+/// 把前端画布挂到内建服务端的帧泵上。切标签回来时重新调用即可。
+#[tauri::command]
+fn x11_attach_viewer(
+    state: tauri::State<'_, XServerState>,
+    frame_channel: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    internal_backend(&state)?.attach_viewer(frame_channel);
+    Ok(())
+}
+
+/// 前端画布销毁/切走时解绑，避免帧泵继续往已经死掉的通道里塞 JPEG。
+#[tauri::command]
+fn x11_detach_viewer(state: tauri::State<'_, XServerState>) -> Result<(), String> {
+    internal_backend(&state)?.detach_viewer();
+    Ok(())
+}
+
+/// 注入一批键盘/鼠标事件。
+#[tauri::command]
+fn x11_send_input(
+    state: tauri::State<'_, XServerState>,
+    events: Vec<xsrv::XInputEvent>,
+) -> Result<(), String> {
+    internal_backend(&state)?.send_input(&events)
+}
+
+/// 内建服务端的屏幕尺寸（前端用来设置 canvas 尺寸与坐标换算）。
+#[tauri::command]
+fn x11_screen_size(state: tauri::State<'_, XServerState>) -> Result<(u16, u16), String> {
+    Ok(internal_backend(&state)?.screen_size())
 }
 
 // ---------- Tunneling ----------
@@ -1787,6 +2079,7 @@ pub fn run() {
             secret_store_status, save_secret, get_secret, delete_secret,
             import_putty_sessions, export_sessions, import_sessions,
             xserver_start, xserver_stop, xserver_status,xserver_get_config, xserver_save_config,
+            xserver_backend, x11_attach_viewer, x11_detach_viewer, x11_send_input, x11_screen_size,
             tunnel_start, list_tunnels, remove_tunnel,
             telnet_connect, portscan::port_scan,portscan::cancel_scan,
             vnc_connect, vnc_send_input, vnc_set_clipboard_text,vnc_respond_server_key, vnc_attach_frame_channel, vnc_detach_frame_channel, vnc_close,
@@ -1812,4 +2105,43 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SavedSession;
+
+    /// 旧存档没有 `x11` 字段，必须按 `false` 读取，不能因此让整个列表解析失败。
+    #[test]
+    fn saved_session_without_x11_defaults_to_false() {
+        let json = r#"{
+            "name": "u@h:22",
+            "host": "h",
+            "port": 22,
+            "user": "u",
+            "group": "",
+            "color": "",
+            "save_password": false,
+            "protocol": "ssh"
+        }"#;
+        let session: SavedSession = serde_json::from_str(json).unwrap();
+        assert!(!session.x11);
+    }
+
+    #[test]
+    fn saved_session_x11_roundtrips() {
+        let json = r#"{
+            "name": "u@h:22",
+            "host": "h",
+            "port": 22,
+            "user": "u",
+            "group": "",
+            "color": "",
+            "save_password": false,
+            "protocol": "ssh",
+            "x11": true
+        }"#;
+        let session: SavedSession = serde_json::from_str(json).unwrap();
+        assert!(session.x11);
+    }
 }

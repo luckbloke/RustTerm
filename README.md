@@ -67,6 +67,7 @@ Bilingual UI (Chinese / English), light and dark themes, multi-tab, split panes,
 - **Port forwarding**: `127.0.0.1:local_port → remote_host:port`; tunnels can be listed and deleted (deletion actually stops the listener task).
 - **Ping**: invokes the system `ping` and extracts the summary lines.
 - **X11 forwarding**: launches VcXsrv and sets `DISPLAY` for the current SSH session.
+- **Built-in X server (in progress)**: a self-contained X11 server written in Rust is being implemented to replace the external VcXsrv / Xming dependency (no TCP port, no `-ac`, fed straight from the SSH `x11` channel). Design and milestones: [`docs/x11-server.md`](docs/x11-server.md). Until it reaches parity, the external server remains the default.
 - **Package check**: detects whether VcXsrv / Xming / PuTTY / PowerShell are installed, along with their version numbers.
 - **RDP / VNC**: no built-in client; uses the system `mstsc` or opens the TightVNC download page.
 
@@ -114,10 +115,31 @@ npm run dev
 ### Production build
 
 ```bash
-npm run tauri build
+npm run build:release
 ```
 
 Output: `src-tauri/target/release/bundle/`. The `beforeBuildCommand` runs `npm run build` first (type check + Vite bundle to `dist/`).
+
+`build:release` is a thin wrapper around `npm run tauri build`: it points `TEMP`/`TMP` at `.build-tmp/` inside the project before invoking the Tauri CLI, which avoids the `LNK1104` failure described below. Extra arguments are forwarded, e.g. `npm run build:release -- --bundles msi`. `npm run tauri build` still works if you prefer it.
+
+#### Build fails with `LNK1104: cannot open file ...\Temp\lnk{...}.tmp`
+
+MSVC's `lib.exe` / `link.exe` create scratch files such as `lnk{GUID}.tmp` in `%TEMP%`. When the system drive's temp folder is nearly full, or a third-party security suite filters file creation there, the tool cannot create that file and the build stops with exit code `1104`. The failure appears in whichever dependency happens to archive C objects first (in this project it was `aws-lc-sys`, before the SSH crypto backend was switched to `ring`):
+
+```
+LINK : fatal error LNK1104: cannot open file "C:\Users\<user>\AppData\Local\Temp\lnk{...}.tmp"
+error occurred in cc-rs: command did not execute successfully (status code exit code: 1104): "...\lib.exe" "-out:...libaws_lc_0_45_0_crypto.a" ...
+```
+
+This is an environment problem, not a source problem. `npm run build:release` already handles it; if you build by hand, set the temp variables yourself:
+
+```powershell
+New-Item -ItemType Directory -Force D:\build-tmp | Out-Null
+$env:TEMP = 'D:\build-tmp'; $env:TMP = 'D:\build-tmp'
+npm run tauri build
+```
+
+To keep it from coming back: allow-list `%USERPROFILE%\.cargo`, `src-tauri\target`, the temp folder above, and the VS Build Tools directory in your antivirus product, and free up space on the system drive (MSVC needs several GB of temp space).
 
 ### Common scripts
 
@@ -127,8 +149,9 @@ Output: `src-tauri/target/release/bundle/`. The `beforeBuildCommand` runs `npm r
 | `npm run typecheck` | Runs `tsc --noEmit` for type checking |
 | `npm run check:i18n` | Verifies that Chinese and English strings are aligned and complete |
 | `npm run build` | Type check + bundle the frontend into `dist/` |
+| `npm run build:release` | Production build (sets `TEMP`/`TMP`, runs `tauri build`) |
 | `npm run tauri dev` | Development mode (frontend + Rust) |
-| `npm run tauri build` | Produces the installer |
+| `npm run tauri build` | Produces the installer (raw Tauri CLI) |
 
 ### Rust-only checks
 
@@ -170,7 +193,7 @@ Note that with this approach the artifacts are not under `src-tauri/target`, whi
 
 When a modal is open, the shortcuts above do **not** pass through to the main UI — the keyboard belongs to the current dialog.
 
-**Right-click inside a terminal** opens an action menu: copy / paste / clear / select all (acting on the pane under the cursor, so the correct pane is targeted in split view).
+**Right-click** opens a clickable popup menu instead of asking you to type a number: inside a terminal it offers copy / paste / clear / select all (acting on the pane under the cursor, so the correct pane is targeted in split view); tabs, the SFTP list, and the local file list have their own menus. Items that do not apply are greyed out, and the menu can also be driven with `↑` / `↓` / `Enter` / `Esc`.
 
 ---
 
@@ -187,7 +210,10 @@ When a modal is open, the shortcuts above do **not** pass through to the main UI
 ├── vite.config.ts
 ├── icon.png
 ├── vcxsrv-*.installer.exe     VcXsrv installer (optional component, not bundled into the app; intentionally committed — see below)
+├── docs
+│   └── x11-server.md          Self-built in-process X server: design, milestones, risks
 ├── scripts
+│   ├── build-release.mjs      Production build entry (`npm run build:release`): sets TEMP/TMP, runs tauri build
 │   ├── check-i18n.mjs         Verifies Chinese/English string alignment + reference completeness
 │   └── verify-tab-logic.mjs   Regression check for tab index arithmetic
 ├── src

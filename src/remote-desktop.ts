@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 
 interface RemoteSession {
   id: string;
-  type: 'vnc' | 'rdp' | 'spice';
+  type: 'vnc' | 'rdp' | 'spice' | 'x11';
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   wrapper: HTMLElement;
@@ -23,6 +23,9 @@ const pendingResolutions = new Map<string, { width: number; height: number }>();
 const drawingSessions = new Set<string>();
 
 const MOUSE_INTERVAL_MS = 16;
+
+/** RDP 安全层模式："auto"（默认）或 "tls"（兼容 Windows Server 2008）。 */
+const RDP_SECURITY_MODE_KEY = 'rustterm.rdpSecurityMode';
 
 /** 每个 RDP 会话的输入事件队列。 */
 const rdpInputQueues = new Map<string, any[]>();
@@ -199,6 +202,7 @@ export async function connectRemote(
     ).catch(() => {});
   } else if (type === 'rdp') {
     const frameChannel = new Channel<ArrayBuffer>();
+    const securityMode = localStorage.getItem(RDP_SECURITY_MODE_KEY) === 'tls' ? 'tls' : 'auto';
     sessionId = await invoke<string>('rdp_connect', {
       host, port, username, password,
       width: initW, height: initH,
@@ -206,6 +210,7 @@ export async function connectRemote(
       colorDepth: 32,
       certificatePolicy: 'prompt',
       clipboardMode: 'text-and-files',
+      securityMode,
       frameChannel,
     });
     frameChannel.onmessage = (raw) => handleBinaryFrame(sessionId, raw);
@@ -267,6 +272,59 @@ export async function connectRemote(
   return sessionId;
 }
 
+/**
+ * 连接**进程内** X server 的显示（内建后端）。
+ *
+ * 与 VNC/RDP 的区别：
+ * - 会话只有一个（服务端就是本进程里的 `xsrv`），sessionId 固定 `x11`；
+ * - 帧格式完全一致，所以渲染仍然走 `handleBinaryFrame`；
+ * - 输入走 `x11_send_input`，键位发的是 keysym（服务端反查 keycode），
+ *   这样 Home/End/方向键不会和数字键盘的 scancode 撞在一起。
+ */
+export async function connectX11(wrapper: HTMLElement): Promise<string> {
+  const sessionId = 'x11';
+
+  // 屏幕尺寸由服务端决定（启动时按窗口大小建屏），不能拿 canvas 反推
+  const [screenWidth, screenHeight] = await invoke<[number, number]>('x11_screen_size');
+
+  const previous = sessions.get(sessionId);
+  if (previous) {
+    previous.canvas.remove();
+    sessions.delete(sessionId);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = screenWidth || 1280;
+  canvas.height = screenHeight || 800;
+  canvas.style.width = '100%';
+  canvas.style.height = '100%';
+  canvas.style.background = '#000';
+  canvas.style.display = 'block';
+  canvas.style.outline = 'none';
+  canvas.style.cursor = 'default';
+  canvas.tabIndex = 0;
+
+  wrapper.textContent = '';
+  wrapper.appendChild(canvas);
+
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) throw new Error('无法获取 canvas 2D 上下文');
+
+  const frameChannel = new Channel<ArrayBuffer>();
+  frameChannel.onmessage = (raw) => handleBinaryFrame(sessionId, raw);
+
+  // 先登记会话再挂通道：attach 会立刻推一张整屏，晚了这一帧就被丢掉
+  sessions.set(sessionId, {
+    id: sessionId, type: 'x11', canvas, ctx, wrapper,
+    width: canvas.width, height: canvas.height,
+  });
+
+  await invoke('x11_attach_viewer', { frameChannel });
+  bindInput(sessionId, 'x11', canvas);
+  canvas.focus();
+  return sessionId;
+}
+
 async function handleBinaryFrame(
   sessionId: string,
   raw: ArrayBuffer | Uint8Array,
@@ -317,7 +375,57 @@ async function handleBinaryFrame(
   }
 }
 
-function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice', canvas: HTMLCanvasElement): void {
+/** 每个 X11 视图的输入队列（16ms 合批，和 VNC/RDP 同一套节奏）。 */
+const x11InputQueues = new Map<string, any[]>();
+/** 按下的 keysym 集合：失焦时逐个补发抬起，否则远端会"卡键"。 */
+const x11PressedKeys = new Map<string, Set<number>>();
+
+function ensureX11Flush(sessionId: string): void {
+  if (x11InputQueues.has(sessionId)) return;
+  x11InputQueues.set(sessionId, []);
+  setInterval(() => {
+    const queue = x11InputQueues.get(sessionId);
+    if (!queue || queue.length === 0) return;
+    const events = queue.splice(0, queue.length);
+    invoke('x11_send_input', { events }).catch((err) => {
+      console.error('[X11] input 失败:', err);
+    });
+  }, 16);
+}
+
+function pushX11Input(sessionId: string, event: any): void {
+  ensureX11Flush(sessionId);
+  x11InputQueues.get(sessionId)?.push(event);
+}
+
+/** 画布坐标：CSS 尺寸与屏幕像素通常不一致（窗口被缩放），必须按比例换算。 */
+function x11CanvasPoint(canvas: HTMLCanvasElement, e: MouseEvent): { x: number; y: number } {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: Math.round(((e.clientX - rect.left) / rect.width) * canvas.width),
+    y: Math.round(((e.clientY - rect.top) / rect.height) * canvas.height),
+  };
+}
+
+/**
+ * 指针事件：X 是先定位再按键，所以按下/抬起都要先发一次 pointer。
+ * `e.button` 是 0/1/2（左/中/右），X 的键号从 1 开始。
+ */
+function sendPointerX11(
+  sessionId: string,
+  canvas: HTMLCanvasElement,
+  e: MouseEvent,
+  kind: 'move' | 'down' | 'up',
+): void {
+  const { x, y } = x11CanvasPoint(canvas, e);
+  pushX11Input(sessionId, { type: 'pointer', x, y });
+  if (kind === 'move') return;
+  const button = e.button === 0 ? 1 : e.button === 1 ? 2 : e.button === 2 ? 3 : 0;
+  if (button === 0) return;
+  pushX11Input(sessionId, { type: 'button', button, pressed: kind === 'down' });
+}
+
+function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice' | 'x11', canvas: HTMLCanvasElement): void {
   canvas.tabIndex = 0;
   canvas.focus();
 
@@ -330,6 +438,13 @@ function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice', canvas: HTM
       const keysym = keyToKeysym(e);
       if (keysym === 0) return;
       pushVncInput(sessionId, { type: 'key', keysym, pressed: true });
+    } else if (type === 'x11') {
+      const keysym = keyToKeysym(e);
+      if (keysym === 0) return;
+      let pressed = x11PressedKeys.get(sessionId);
+      if (!pressed) { pressed = new Set(); x11PressedKeys.set(sessionId, pressed); }
+      pressed.add(keysym);
+      pushX11Input(sessionId, { type: 'key', keysym, pressed: true });
     } else if (type === 'rdp') {
       const sc = keyToScancode(e);
       if (sc === 0) return;
@@ -349,6 +464,11 @@ function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice', canvas: HTM
       const keysym = keyToKeysym(e);
       if (keysym === 0) return;
       pushVncInput(sessionId, { type: 'key', keysym, pressed: false });
+    } else if (type === 'x11') {
+      const keysym = keyToKeysym(e);
+      if (keysym === 0) return;
+      x11PressedKeys.get(sessionId)?.delete(keysym);
+      pushX11Input(sessionId, { type: 'key', keysym, pressed: false });
     } else if (type === 'rdp') {
       const sc = keyToScancode(e);
       if (sc === 0) return;
@@ -371,12 +491,14 @@ function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice', canvas: HTM
     if (type === 'vnc') sendPointerVnc(sessionId, canvas, e);
     else if (type === 'rdp') sendPointerRdp(sessionId, canvas, e, true);
     else if (type === 'spice') sendPointerSpice(sessionId, canvas, e, true);
+    else if (type === 'x11') sendPointerX11(sessionId, canvas, e, 'down');
   });
 
   canvas.addEventListener('mouseup', (e) => {
     if (type === 'vnc') sendPointerVnc(sessionId, canvas, e);
     else if (type === 'rdp') sendPointerRdp(sessionId, canvas, e, false);
     else if (type === 'spice') sendPointerSpice(sessionId, canvas, e, false);
+    else if (type === 'x11') sendPointerX11(sessionId, canvas, e, 'up');
   });
 
   let lastMouseSend = 0;
@@ -387,10 +509,20 @@ function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice', canvas: HTM
     if (type === 'vnc') sendPointerVnc(sessionId, canvas, e);
     else if (type === 'rdp') sendPointerRdpMove(sessionId, canvas, e);
     else if (type === 'spice') sendPointerSpiceMove(sessionId, canvas, e);
+    else if (type === 'x11') sendPointerX11(sessionId, canvas, e, 'move');
   });
 
   // ===== 滚轮（仅 RDP）=====
   canvas.addEventListener('wheel', (e) => {
+    if (type === 'x11') {
+      // X 没有滚轮：一次滚动拆成若干组 4/5 号键的按放
+      e.preventDefault();
+      const steps = Math.max(1, Math.min(10, Math.round(Math.abs(e.deltaY) / 100)));
+      for (let i = 0; i < steps; i += 1) {
+        pushX11Input(sessionId, { type: 'scroll', up: e.deltaY < 0 });
+      }
+      return;
+    }
     if (type !== 'rdp') return;
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
@@ -420,7 +552,15 @@ function bindInput(sessionId: string, type: 'vnc' | 'rdp' | 'spice', canvas: HTM
 
   // ===== 失焦时释放所有按键 =====
     canvas.addEventListener('blur', () => {
-    if (type === 'rdp') {
+    if (type === 'x11') {
+      const set = x11PressedKeys.get(sessionId);
+      if (set) {
+        for (const keysym of set) {
+          pushX11Input(sessionId, { type: 'key', keysym, pressed: false });
+        }
+        set.clear();
+      }
+    } else if (type === 'rdp') {
       pushRdpInput(sessionId, { kind: 'release-all-keys' });
     } else if (type === 'vnc') {
       pushVncInput(sessionId, { type: 'release-all-keys' });
@@ -862,8 +1002,13 @@ export function setupRemoteListeners(): void {
   }).catch(() => {});
 }
 
-export async function closeRemote(sessionId: string, type: 'vnc' | 'rdp' | 'spice'): Promise<void> {
-  if (type === 'vnc') {
+export async function closeRemote(sessionId: string, type: 'vnc' | 'rdp' | 'spice' | 'x11'): Promise<void> {
+  if (type === 'x11') {
+    // 内建 X server 只有一个视图，解绑帧通道即可；服务端本身不关
+    await invoke('x11_detach_viewer').catch(() => {});
+    x11InputQueues.delete(sessionId);
+    x11PressedKeys.delete(sessionId);
+  } else if (type === 'vnc') {
     await invoke('vnc_close', { sessionId }).catch(() => {});
     vncInputQueues.delete(sessionId);
   } else if (type === 'rdp') {

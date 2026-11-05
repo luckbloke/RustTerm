@@ -75,6 +75,10 @@
       <option value="password" data-i18n="authPassword"></option>
       <option value="key" data-i18n="authKey"></option>
     </select>
+    <label class="inline-check" data-i18n-title="quickX11Title">
+      <input id="quick-x11" type="checkbox" />
+      <span data-i18n="quickX11"></span>
+    </label>
     <button id="btn-connect" data-i18n="quickConnectConnect"></button>
   </div>
 
@@ -236,6 +240,7 @@
           <button class="settings-nav-item active" data-settings-tab="terminal" data-i18n="settingsTabTerminal">终端</button>
           <button class="settings-nav-item" data-settings-tab="hostkey" data-i18n="settingsTabHostKey">主机密钥</button>
           <button class="settings-nav-item" data-settings-tab="local-terminal" data-i18n="settingsTabLocalTerminal">本地终端</button>
+          <button class="settings-nav-item" data-settings-tab="rdp" data-i18n="settingsTabRdp">RDP</button>
         </nav>
         <div class="settings-panels">
           <section class="settings-panel active" data-settings-panel="terminal">
@@ -273,6 +278,17 @@
               <span data-i18n="terminalArgs">参数（空格分隔）</span>
               <input id="terminal-args" type="text" spellcheck="false" autocomplete="off" />
             </label>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="rdp">
+            <label class="stacked">
+              <span data-i18n="settingsRdpSecurity"></span>
+              <select id="set-rdp-security">
+                <option value="auto" data-i18n="rdpSecurityAuto"></option>
+                <option value="tls" data-i18n="rdpSecurityTls"></option>
+              </select>
+            </label>
+            <p class="hint" data-i18n="rdpSecurityHint"></p>
           </section>
         </div>
       </div>
@@ -416,48 +432,61 @@
     </div>
   </div>
 
-    <!-- 新建 SSH 会话表单 -->
-  <div id="ssh-new-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <!-- 新建会话表单：SSH / RDP / VNC / SPICE 共用一套字段，按协议显示隐藏 -->
+  <div id="new-session-modal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-content">
-      <h2 data-i18n="sshNewTitle">新建 SSH 会话</h2>
+      <h2 data-i18n="newSessionTitle">新建会话</h2>
+      <label class="stacked">
+        <span data-i18n="newSessionProtocol">协议</span>
+        <select id="ns-protocol">
+          <option value="ssh">SSH</option>
+          <option value="rdp">RDP</option>
+          <option value="vnc">VNC</option>
+          <option value="spice">SPICE</option>
+        </select>
+      </label>
       <label>
         <span data-i18n="sshNewHost">主机</span>
-        <input id="ssh-new-host" type="text" placeholder="example.com" spellcheck="false" autocomplete="off" />
+        <input id="ns-host" type="text" placeholder="example.com" spellcheck="false" autocomplete="off" />
       </label>
       <label>
         <span data-i18n="sshNewPort">端口</span>
-        <input id="ssh-new-port" type="number" value="22" min="1" max="65535" />
+        <input id="ns-port" type="number" min="1" max="65535" />
       </label>
-      <label>
+      <label id="ns-user-row">
         <span data-i18n="sshNewUser">用户名</span>
-        <input id="ssh-new-user" type="text" placeholder="root" spellcheck="false" autocomplete="off" />
+        <input id="ns-user" type="text" placeholder="root" spellcheck="false" autocomplete="off" />
       </label>
-      <label class="stacked">
+      <label id="ns-auth-row" class="stacked">
         <span data-i18n="authMethodTitle">认证方式</span>
-        <select id="ssh-new-auth">
+        <select id="ns-auth">
           <option value="password" data-i18n="authPassword">密码</option>
           <option value="key" data-i18n="authKey">密钥</option>
         </select>
       </label>
-      <label id="ssh-new-password-row">
-        <span data-i18n="sshNewPassword">密码</span>
-        <input id="ssh-new-password" type="password" autocomplete="off" />
-      </label>
-      <label id="ssh-new-key-path-row" class="hidden">
+      <label id="ns-key-path-row" class="hidden">
         <span data-i18n="sshNewKeyPath">私钥路径</span>
-        <input id="ssh-new-key-path" type="text" placeholder="C:\Users\me\.ssh\id_rsa" spellcheck="false" autocomplete="off" />
+        <input id="ns-key-path" type="text" placeholder="C:\Users\me\.ssh\id_rsa" spellcheck="false" autocomplete="off" />
       </label>
-      <label id="ssh-new-passphrase-row" class="hidden">
+      <label id="ns-passphrase-row" class="hidden">
         <span data-i18n="sshNewPassphrase">私钥口令</span>
-        <input id="ssh-new-passphrase" type="password" autocomplete="off" />
+        <input id="ns-passphrase" type="password" autocomplete="off" />
       </label>
-      <label>
+      <label id="ns-password-row">
+        <span data-i18n="sshNewPassword">密码</span>
+        <input id="ns-password" type="password" autocomplete="off" />
+      </label>
+      <label id="ns-jump-row">
         <span data-i18n="sshNewJump">跳板机（可空）</span>
-        <input id="ssh-new-jump" type="text" placeholder="user@host:22" spellcheck="false" autocomplete="off" />
+        <input id="ns-jump" type="text" placeholder="user@host:22" spellcheck="false" autocomplete="off" />
+      </label>
+      <label id="ns-x11-row" class="inline-check" data-i18n-title="sshNewX11Title">
+        <input id="ns-x11" type="checkbox" />
+        <span data-i18n="sshNewX11">启用 X11 转发</span>
       </label>
       <div class="modal-actions">
-        <button id="ssh-new-cancel" data-i18n="commonCancel">取消</button>
-        <button id="ssh-new-ok" class="primary" data-i18n="quickConnectConnect">连接</button>
+        <button id="ns-cancel" data-i18n="commonCancel">取消</button>
+        <button id="ns-ok" class="primary" data-i18n="quickConnectConnect">连接</button>
       </div>
     </div>
   </div>
@@ -493,6 +522,9 @@
       <div class="modal-actions"><button id="alert-ok" class="primary" data-i18n="commonConfirm"></button></div>
     </div>
   </div>
+
+  <!-- 右键菜单：菜单项由 showContextMenu() 按需生成，不放静态文案 -->
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
 
   <script type="module" src="/src/main.ts"></script>
 </body>

@@ -1,6 +1,6 @@
 [package]
 name = "rustterm-tauri"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 
 [lib]
@@ -18,10 +18,30 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "5"
 portable-pty = "0.8"
-aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 
-# SSH：vendor 版本，和 ironrdp 的 rc 依赖对齐
-russh = { path = "../vendor/russh/russh", features = ["des", "flate2", "ring", "rsa"] }
+# 自研进程内 X server（设计见 docs/x11-server.md）：只复用线格式编解码与资源 ID
+# 分配，服务端语义（资源表、绘制、事件、扩展）自己写。纯 Rust，不引入 C 依赖。
+x11rb-protocol = { version = "0.13", default-features = false, features = [
+    "std",
+    "request-parsing",
+    "composite",
+    "damage",
+    "randr",
+    "render",
+    "shape",
+    "shm",
+    "xfixes",
+    "xinput",
+    "xkb",
+    "xtest",
+] }
+
+# SSH：vendor 版本，和 ironrdp 的 rc 依赖对齐。
+# 加密后端只开 ring（russh 要求 aws-lc-rs / ring 至少选一个）：这样不会引入
+# aws-lc-rs → aws-lc-sys 那一整套 AWS-LC C 库，构建更快，也不用再让 MSVC 的
+# lib.exe 去归档 C 目标文件（那条路径会被安全软件的文件过滤驱动拦掉，
+# 表现为 LNK1104 / 退出码 1104，见 README「构建报 LNK1104」一节）。
+russh = { path = "../vendor/russh/russh", default-features = false, features = ["des", "flate2", "ring", "rsa"] }
 russh-sftp = { path = "../vendor/russh-sftp" }
 
 tokio = { version = "1", features = ["full", "process"] }

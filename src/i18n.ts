@@ -83,6 +83,8 @@ const zh: Dict & typeof staticText = {
   quickPlaceholder: '快速连接…  例如 user@host:22',
   jumpPlaceholder: '跳板机（可空）  user@host:22',
   authMethodTitle: '认证方式',
+  quickX11: 'X11',
+  quickX11Title: '启用 SSH X11 转发',
 
   // ---------- 欢迎页 ----------
   welcomeLogo: 'RustTerm',
@@ -130,8 +132,6 @@ const zh: Dict & typeof staticText = {
   // ---------- 标签页 ----------
   tabRename: '重命名',
   tabRenamePrompt: '新标题：',
-  tabMenuTitle: '标签操作',
-  tabMenuBody: ({ title }: { title: string }) => `对「${title}」操作：\n1. 重命名\n2. 关闭\n3. 关闭其他\n4. 设置颜色\n输入编号：`,
   tabColor: '标签颜色',
   tabColorPrompt: '颜色（如 #ff0000，留空清除）：',
   tabClosed: ({ title }: { title: string }) => `会话 ${title} 已断开`,
@@ -140,6 +140,9 @@ const zh: Dict & typeof staticText = {
   tabGroupLeft: ({ title }: { title: string }) => `标签「${title}」退出同步组`,
   multiExecOn: ({ group }: { group: number }) => `多窗口同步已开启：按键将同步到 G${group} 全部窗口`,
   multiExecOff: '多窗口同步已关闭',
+  multiExecConfirmTitle: '开启同步输入',
+  multiExecConfirmBody: ({ n }: { n: number }) =>
+    `开启后，你在任意标签里按下的每个键都会同时发到全部 ${n} 个标签——回车、y、Ctrl+C 这类确认/中断键也会一起发出去。\n\n确定开启吗？`,
   termMultiExecRow: '同步输入（所有窗口一起执行命令）',
 
   // ---------- 分屏 ----------
@@ -151,12 +154,31 @@ const zh: Dict & typeof staticText = {
   splitClosed: '已关闭分屏',
   splitFailed: ({ err }: { err: string }) => `分屏失败: ${err}`,
 
-  // ---------- 终端右键 ----------
-  termMenuTitle: '终端操作',
-  termMenuBody: ({ hasSelection }: { hasSelection: boolean }) =>
-    hasSelection
-      ? '1. 复制\n2. 粘贴\n3. 清屏\n4. 全选\n输入编号：'
-      : '1. 粘贴\n2. 清屏\n3. 全选\n输入编号：',
+  // ---------- 右键菜单 ----------
+  // 菜单项文案由各菜单按自身语义挑用，因此放在一起按"动作"取通用名。
+  menuCopy: '复制',
+  menuPaste: '粘贴',
+  menuClear: '清屏',
+  menuSelectAll: '全选',
+  menuRename: '重命名',
+  menuDelete: '删除',
+  menuClose: '关闭',
+  menuCloseOthers: '关闭其他',
+  menuSetColor: '设置颜色',
+  menuDownload: '下载',
+  menuDownloadResume: '续传下载',
+  menuOpen: '打开',
+  menuRevealInExplorer: '在资源管理器中显示',
+
+  // ---------- 本地文件面板 ----------
+  localRenameTitle: '重命名',
+  localRenamePrompt: '新名称：',
+  localRenameFailed: ({ err }: { err: string }) => `重命名失败: ${err}`,
+  localDeleteTitle: '删除',
+  localDeleteConfirm: ({ name }: { name: string }) => `确定删除「${name}」？`,
+  localDeleteConfirmDir: ({ name }: { name: string }) => `确定删除「${name}」？\n（目录及其内容会被递归删除）`,
+  localDeleteFailed: ({ err }: { err: string }) => `删除失败: ${err}`,
+  localOpenFailed: ({ err }: { err: string }) => `打开失败: ${err}`,
 
   // ---------- 查找 ----------
   findPlaceholder: '查找…',
@@ -172,8 +194,6 @@ const zh: Dict & typeof staticText = {
   sftpAllHidden: '（目录内只有隐藏文件，已按设置隐藏）',
   sftpListFailed: ({ err }: { err: string }) => `列目录失败: ${err}`,
   sftpCount: ({ n }: { n: number }) => `${n} 项`,
-  sftpMenuTitle: 'SFTP 操作',
-  sftpMenuBody: ({ name }: { name: string }) => `对「${name}」：\n1. 下载\n2. 续传下载\n3. 重命名\n4. 删除\n输入编号：`,
   sftpRenameTitle: '重命名',
   sftpRenamePrompt: '新名称：',
   sftpRenamed: ({ from, to }: { from: string; to: string }) => `已重命名 ${from} → ${to}`,
@@ -236,7 +256,10 @@ const zh: Dict & typeof staticText = {
   tunnelFailed: ({ err }: { err: string }) => `隧道失败: ${err}`,
 
   // ---------- SSH 连接 ----------
-  sshNewTitle: '新建 SSH 会话',
+  newSessionTitle: '新建会话',
+  newSessionProtocol: '协议',
+  nsNeedHost: '请填写主机',
+  nsNeedUser: '请填写用户名',
   sshNewHost: '主机',
   sshNewPort: '端口',
   sshNewUser: '用户名',
@@ -244,6 +267,11 @@ const zh: Dict & typeof staticText = {
   sshNewKeyPath: '私钥路径',
   sshNewPassphrase: '私钥口令',
   sshNewJump: '跳板机（可空）',
+  sshNewX11: '启用 X11 转发',
+  sshNewX11Title: '把远端的 X11 程序显示到本机',
+  sshX11Failed: 'X11 转发被服务器拒绝（sshd 未开 X11Forwarding 或缺少 xauth），反向端口转发也没能设置 DISPLAY：请检查远端 AllowTcpForwarding',
+  sshX11Timeout: 'sshd 没有回复 x11-req（可能不支持 X11 转发），反向端口转发也没能设置 DISPLAY：请检查远端 AllowTcpForwarding',
+  sshX11Fallback: ({ display }: { display: string }) => `sshd 未转发 X11，已用反向端口设置远端 DISPLAY=${display}`,
   sshFormatError: '请使用 user@host:port 格式',
   sshPasswordTitle: 'SSH 密码',
   sshPasswordPrompt: ({ user, host }: { user: string; host: string }) => `请输入 ${user}@${host} 的密码：`,
@@ -337,6 +365,8 @@ const zh: Dict & typeof staticText = {
   aiApiKey: 'API Key',
   aiBaseUrl: 'Base URL',
   aiModel: '模型',
+  aiMaxTokens: '最大 Token 数',
+  aiTemperature: '温度（0-1）',
   aiConfigHint: 'API Key 仅保存在本地。Ollama 不需要 Key。',
   aiDangerConfirm: ({ cmd }: { cmd: string }) => `⚠️ 即将执行危险命令：\n\n${cmd}\n\n确认执行？`,
   aiExecuted: '已执行',
@@ -358,8 +388,6 @@ const zh: Dict & typeof staticText = {
   aiStop: '停止 Agent',
     
   // RDP（新增）
-  rdpHostPrompt: 'RDP 服务器地址：',
-  rdpPortPrompt: '端口（默认 3389）：',
   rdpUserPrompt: '用户名：',
   rdpPasswordPrompt: '密码：',
   rdpConnecting: ({ host, port }: { host: string; port: number }) => `正在连接 RDP ${host}:${port}…`,
@@ -379,8 +407,6 @@ const zh: Dict & typeof staticText = {
   rdpStateCertificate: 'RDP：正在验证证书…',
 
   // VNC（新增）
-  vncHostPrompt: 'VNC 服务器地址：',
-  vncPortPrompt: '端口（默认 5900）：',
   vncPasswordPrompt: 'VNC 密码：',
   vncConnecting: ({ host, port }: { host: string; port: number }) => `正在连接 VNC ${host}:${port}…`,
   vncConnected: ({ host }: { host: string }) => `VNC 已连接 ${host}`,
@@ -390,8 +416,6 @@ const zh: Dict & typeof staticText = {
 
   // SPICE（新增）
   spiceTitle: 'SPICE',
-  spiceHostPrompt: 'SPICE 服务器地址：',
-  spicePortPrompt: '端口（默认 5930）：',
   spicePasswordPrompt: 'SPICE 密码（ticket）：',
   spiceConnecting: ({ host, port }: { host: string; port: number }) => `正在连接 SPICE ${host}:${port}…`,
   spiceConnected: ({ host }: { host: string }) => `SPICE 已连接 ${host}`,
@@ -416,6 +440,11 @@ const zh: Dict & typeof staticText = {
   settingsTabTerminal: '终端',
   settingsTabHostKey: '主机密钥',
   settingsTabLocalTerminal: '本地终端',
+  settingsTabRdp: 'RDP',
+  settingsRdpSecurity: 'RDP 安全层：',
+  rdpSecurityAuto: '自动（优先 NLA/CredSSP）',
+  rdpSecurityTls: '仅 TLS（兼容 Windows Server 2008）',
+  rdpSecurityHint: 'Windows Server 2008 / 2008 R2 等旧系统不支持 NLA 时，请选择「仅 TLS」。自动模式在 CredSSP 失败后也会自动回退到 TLS。',
 
   // ---------- 关于 ----------
   aboutTitle: '关于 RustTerm',
@@ -436,8 +465,11 @@ const zh: Dict & typeof staticText = {
 
   // ---------- X server ----------
   x11Title: 'X11',
-  x11SetDisplay: 'X server 已启动。\n是否为当前 SSH 会话自动设置 DISPLAY？',
-  x11DisplaySet: '已设置 DISPLAY',
+  x11TabTitle: 'X 屏幕',
+  x11ViewerFailed: ({ err }: { err: string }) => `打开 X 屏幕失败: ${err}`,
+  x11ExternalHint: '当前使用外部 X server（VcXsrv / Xming），画面显示在它自己的窗口里。',
+  x11SetDisplay: 'X server 已启动。是否为当前 SSH 会话设置 DISPLAY？\n（用反向端口转发，真实远程主机也适用）',
+  x11DisplaySet: ({ display }: { display: string }) => `已设置 DISPLAY=${display}`,
   x11SetFailed: ({ err }: { err: string }) => `设置 DISPLAY 失败: ${err}`,
   x11StartFailed: ({ err }: { err: string }) => `启动 X server 失败: ${err}`,
 
@@ -455,10 +487,7 @@ const zh: Dict & typeof staticText = {
   terminalArgs: '参数（空格分隔）',
 
   // ---------- 工具 / 视图菜单 ----------
-  toolsMenuTitle: '工具',
-  toolsMenuBody: '1. SSH\n2. SFTP\n3. Telnet\n4. 端口转发\n5. Ping\n6. 包检查\n编号：',
-  viewMenuTitle: '视图',
-  viewMenuBody: '1. 侧栏\n2. SFTP\n3. 放大\n4. 缩小\n5. 重置字体\n6. 全屏\n编号：',
+  // 菜单项在原生菜单栏里由 menu.rs 定义，这里只剩包检查对话框的标题
   packagesTitle: '已安装组件',
 
   // ---------- 外链 / 其他 ----------
@@ -555,6 +584,8 @@ const en: Dict & typeof staticText = {
   quickPlaceholder: 'Quick connect…  e.g. user@host:22',
   jumpPlaceholder: 'Jump host (optional)  user@host:22',
   authMethodTitle: 'Authentication',
+  quickX11: 'X11',
+  quickX11Title: 'Enable SSH X11 forwarding',
 
   // ---------- welcome ----------
   welcomeLogo: 'RustTerm',
@@ -602,9 +633,6 @@ const en: Dict & typeof staticText = {
   // ---------- tabs ----------
   tabRename: 'Rename',
   tabRenamePrompt: 'New title:',
-  tabMenuTitle: 'Tab actions',
-  tabMenuBody: ({ title }: { title: string }) =>
-    `Actions for “${title}”:\n1. Rename\n2. Close\n3. Close others\n4. Set colour\nEnter a number:`,
   tabColor: 'Tab colour',
   tabColorPrompt: 'Colour (e.g. #ff0000, empty to clear):',
   tabClosed: ({ title }: { title: string }) => `Session ${title} disconnected`,
@@ -613,6 +641,10 @@ const en: Dict & typeof staticText = {
   tabGroupLeft: ({ title }: { title: string }) => `Tab “${title}” left the sync group`,
   multiExecOn: ({ group }: { group: number }) => `Multi-window sync ON: keystrokes are sent to every window in G${group}`,
   multiExecOff: 'Multi-window sync OFF',
+  multiExecConfirmTitle: 'Enable synchronized input',
+  multiExecConfirmBody: ({ n }: { n: number }) =>
+    `Once enabled, every key you press in any tab is sent to all ${n} tabs at once — including Enter, y, and Ctrl+C.`
+    + `\n\nEnable it?`,
   termMultiExecRow: 'Synchronized input (all windows run commands together)',
 
   // ---------- split ----------
@@ -624,12 +656,30 @@ const en: Dict & typeof staticText = {
   splitClosed: 'Split closed',
   splitFailed: ({ err }: { err: string }) => `Split failed: ${err}`,
 
-  // ---------- terminal context menu ----------
-  termMenuTitle: 'Terminal',
-  termMenuBody: ({ hasSelection }: { hasSelection: boolean }) =>
-    hasSelection
-      ? '1. Copy\n2. Paste\n3. Clear\n4. Select all\nEnter a number:'
-      : '1. Paste\n2. Clear\n3. Select all\nEnter a number:',
+  // ---------- context menu ----------
+  menuCopy: 'Copy',
+  menuPaste: 'Paste',
+  menuClear: 'Clear',
+  menuSelectAll: 'Select all',
+  menuRename: 'Rename',
+  menuDelete: 'Delete',
+  menuClose: 'Close',
+  menuCloseOthers: 'Close others',
+  menuSetColor: 'Set colour',
+  menuDownload: 'Download',
+  menuDownloadResume: 'Resume download',
+  menuOpen: 'Open',
+  menuRevealInExplorer: 'Show in File Explorer',
+
+  // ---------- local file panel ----------
+  localRenameTitle: 'Rename',
+  localRenamePrompt: 'New name:',
+  localRenameFailed: ({ err }: { err: string }) => `Rename failed: ${err}`,
+  localDeleteTitle: 'Delete',
+  localDeleteConfirm: ({ name }: { name: string }) => `Delete “${name}”?`,
+  localDeleteConfirmDir: ({ name }: { name: string }) => `Delete “${name}”?\n(The folder and everything inside it will be removed.)`,
+  localDeleteFailed: ({ err }: { err: string }) => `Delete failed: ${err}`,
+  localOpenFailed: ({ err }: { err: string }) => `Could not open: ${err}`,
 
   // ---------- find ----------
   findPlaceholder: 'Find…',
@@ -645,9 +695,6 @@ const en: Dict & typeof staticText = {
   sftpAllHidden: '(only hidden files here — currently hidden by your setting)',
   sftpListFailed: ({ err }: { err: string }) => `Listing failed: ${err}`,
   sftpCount: ({ n }: { n: number }) => `${n} item${n === 1 ? '' : 's'}`,
-  sftpMenuTitle: 'SFTP actions',
-  sftpMenuBody: ({ name }: { name: string }) =>
-    `Actions for “${name}”:\n1. Download\n2. Resume download\n3. Rename\n4. Delete\nEnter a number:`,
   sftpRenameTitle: 'Rename',
   sftpRenamePrompt: 'New name:',
   sftpRenamed: ({ from, to }: { from: string; to: string }) => `Renamed ${from} → ${to}`,
@@ -710,7 +757,10 @@ const en: Dict & typeof staticText = {
   tunnelFailed: ({ err }: { err: string }) => `Tunnel failed: ${err}`,
 
   // ---------- SSH ----------
-  sshNewTitle: 'New SSH session',
+  newSessionTitle: 'New session',
+  newSessionProtocol: 'Protocol',
+  nsNeedHost: 'Host is required',
+  nsNeedUser: 'Username is required',
   sshNewHost: 'Host',
   sshNewPort: 'Port',
   sshNewUser: 'Username',
@@ -718,6 +768,11 @@ const en: Dict & typeof staticText = {
   sshNewKeyPath: 'Private key path',
   sshNewPassphrase: 'Key passphrase',
   sshNewJump: 'Jump host (optional)',
+  sshNewX11: 'Enable X11 forwarding',
+  sshNewX11Title: 'Show remote X11 apps locally',
+  sshX11Failed: 'X11 forwarding was rejected by the server (X11Forwarding off or xauth missing) and reverse port forwarding could not set DISPLAY either: check AllowTcpForwarding on the remote',
+  sshX11Timeout: 'The server did not answer x11-req (X11 forwarding may be unsupported) and reverse port forwarding could not set DISPLAY either: check AllowTcpForwarding on the remote',
+  sshX11Fallback: ({ display }: { display: string }) => `Server did not forward X11; DISPLAY set via reverse port: ${display}`,
   sshFormatError: 'Use the user@host:port format',
   sshPasswordTitle: 'SSH password',
   sshPasswordPrompt: ({ user, host }: { user: string; host: string }) => `Password for ${user}@${host}:`,
@@ -811,6 +866,8 @@ const en: Dict & typeof staticText = {
   aiApiKey: 'API Key',
   aiBaseUrl: 'Base URL',
   aiModel: 'Model',
+  aiMaxTokens: 'Max tokens',
+  aiTemperature: 'Temperature (0-1)',
   aiConfigHint: 'API Key is stored locally. Ollama does not need a key.',
   aiDangerConfirm: ({ cmd }: { cmd: string }) => `⚠️ About to run a dangerous command:\n\n${cmd}\n\nConfirm?`,
   aiExecuted: 'Executed',
@@ -831,8 +888,6 @@ const en: Dict & typeof staticText = {
   aiAgentApprove: ({ cmd }: { cmd: string }) => `⚠️ Agent wants to run a dangerous command:\n\n${cmd}\n\nAllow?`,
   aiStop: 'Stop Agent',
 
-  rdpHostPrompt: 'RDP server address:',
-  rdpPortPrompt: 'Port (default 3389):',
   rdpUserPrompt: 'Username:',
   rdpPasswordPrompt: 'Password:',
   rdpConnecting: ({ host, port }: { host: string; port: number }) => `Connecting to RDP ${host}:${port}…`,
@@ -851,8 +906,6 @@ const en: Dict & typeof staticText = {
   // 英文
   rdpStateCertificate: 'RDP: verifying certificate…',
 
-  vncHostPrompt: 'VNC server address:',
-  vncPortPrompt: 'Port (default 5900):',
   vncPasswordPrompt: 'VNC password:',
   vncConnecting: ({ host, port }: { host: string; port: number }) => `Connecting to VNC ${host}:${port}…`,
   vncConnected: ({ host }: { host: string }) => `VNC connected to ${host}`,
@@ -861,8 +914,6 @@ const en: Dict & typeof staticText = {
   sessNeedRemoteInfo: 'Cannot get remote desktop session info',
 
   spiceTitle: 'SPICE',
-  spiceHostPrompt: 'SPICE server address:',
-  spicePortPrompt: 'Port (default 5930):',
   spicePasswordPrompt: 'SPICE password (ticket):',
   spiceConnecting: ({ host, port }: { host: string; port: number }) => `Connecting to SPICE ${host}:${port}…`,
   spiceConnected: ({ host }: { host: string }) => `SPICE connected to ${host}`,
@@ -887,6 +938,11 @@ const en: Dict & typeof staticText = {
   settingsTabTerminal: 'Terminal',
   settingsTabHostKey: 'Host key',
   settingsTabLocalTerminal: 'Local terminal',
+  settingsTabRdp: 'RDP',
+  settingsRdpSecurity: 'RDP security layer:',
+  rdpSecurityAuto: 'Auto (prefer NLA/CredSSP)',
+  rdpSecurityTls: 'TLS only (Windows Server 2008 compatible)',
+  rdpSecurityHint: 'Choose "TLS only" for legacy systems such as Windows Server 2008 / 2008 R2 that do not support NLA. Auto mode also falls back to TLS when CredSSP fails.',
 
   // ---------- about ----------
   aboutTitle: 'About RustTerm',
@@ -907,8 +963,11 @@ const en: Dict & typeof staticText = {
 
   // ---------- X server ----------
   x11Title: 'X11',
-  x11SetDisplay: 'X server started.\nSet DISPLAY automatically for the current SSH session?',
-  x11DisplaySet: 'DISPLAY set',
+  x11TabTitle: 'X screen',
+  x11ViewerFailed: ({ err }: { err: string }) => `Could not open X screen: ${err}`,
+  x11ExternalHint: 'Using an external X server (VcXsrv / Xming); the display opens in its own window.',
+  x11SetDisplay: 'X server started. Set DISPLAY for the current SSH session?\n(reverse port forwarding, works with real remote hosts)',
+  x11DisplaySet: ({ display }: { display: string }) => `DISPLAY set to ${display}`,
   x11SetFailed: ({ err }: { err: string }) => `Could not set DISPLAY: ${err}`,
   x11StartFailed: ({ err }: { err: string }) => `Could not start X server: ${err}`,
 
@@ -926,10 +985,7 @@ const en: Dict & typeof staticText = {
   terminalArgs: 'Arguments (space-separated)',
 
   // ---------- tools / view menus ----------
-  toolsMenuTitle: 'Tools',
-  toolsMenuBody: '1. SSH\n2. SFTP\n3. Telnet\n4. Port forwarding\n5. Ping\n6. Check packages\nEnter a number:',
-  viewMenuTitle: 'View',
-  viewMenuBody: '1. Sidebar\n2. SFTP\n3. Zoom in\n4. Zoom out\n5. Reset font\n6. Fullscreen\nEnter a number:',
+  // Menu items themselves live in the native menu bar (menu.rs)
   packagesTitle: 'Installed components',
 
   // ---------- external ----------

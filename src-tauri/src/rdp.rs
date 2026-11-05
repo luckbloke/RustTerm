@@ -171,6 +171,8 @@ pub struct RdpConnectParams {
     pub certificate_policy: String,
     /// "disabled" | "text-only" | "text-and-files"
     pub clipboard_mode: String,
+    /// "auto"（默认，先尝试 CredSSP/NLA）| "tls"（只用 TLS，兼容 Windows Server 2008）
+    pub security_mode: String,
 }
 
 type SharedFrameChannel = Arc<StdMutex<Option<Channel<InvokeResponseBody>>>>;
@@ -455,6 +457,24 @@ fn classify_error<E: std::fmt::Debug>(e: &E) -> RdpErrorKind {
     }
 }
 
+fn looks_like_credssp_failure(message: &str) -> bool {
+    let msg = message.to_lowercase();
+    // 凭据错误不是协议兼容性问题，不要因此回退到图形登录。
+    if msg.contains("wrong password")
+        || msg.contains("invalid password")
+        || msg.contains("status_logon_failure")
+        || msg.contains("password is incorrect")
+    {
+        return false;
+    }
+    msg.contains("credssp")
+        || msg.contains("tsrequest")
+        || msg.contains("ntlm")
+        || msg.contains("tls alert")
+        || msg.contains("internal_error")
+        || msg.contains("internal error")
+}
+
 fn reconnect_delay(attempt: u32) -> std::time::Duration {
     let base_ms = match attempt {
         0 | 1 => 1_000u64,
@@ -647,6 +667,7 @@ pub async fn connect(
     color_depth: u8,
     certificate_policy: String,
     clipboard_mode: String,
+    security_mode: String,
     frame_channel: Channel<InvokeResponseBody>,
     pending_certificates: RdpCertificatePendingMap,
 ) -> Result<RdpHandle> {
@@ -681,6 +702,7 @@ pub async fn connect(
         color_depth,
         certificate_policy,
         clipboard_mode,
+        security_mode,
     };
 
     eprintln!(
@@ -738,6 +760,8 @@ async fn run_session_loop(
     let mut attempt: u32 = 0;
     let mut current_w = width;
     let mut current_h = height;
+    // "tls" 模式直接跳过 CredSSP；"auto" 先尝试 NLA，失败后自动回退。
+    let mut tls_only = params.security_mode == "tls";
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -746,7 +770,14 @@ async fn run_session_loop(
 
         emit_state(&app, &sid, RdpState::Connecting, Some("正在连接".to_string()), None);
 
-        let config = match build_config(&params, current_w, current_h, &app, &pending_certificates) {
+        let config = match build_config(
+            &params,
+            current_w,
+            current_h,
+            tls_only,
+            &app,
+            &pending_certificates,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 emit_state(
@@ -1024,6 +1055,22 @@ async fn run_session_loop(
 
         eprintln!("[RDP] 会话失败（{failed_kind:?}）: {failed_message}");
 
+        // CredSSP/NLA 与老系统（Windows Server 2008 / 2008 R2）不兼容时，
+        // 自动退回纯 TLS 安全层，让服务器显示图形登录界面。
+        if !tls_only && looks_like_credssp_failure(&failed_message) {
+            eprintln!("[RDP] CredSSP/NLA 失败，回退到纯 TLS 模式重试");
+            tls_only = true;
+            attempt = 0;
+            emit_state(
+                &app,
+                &sid,
+                RdpState::Connecting,
+                Some("CredSSP 不可用，改用 TLS 重试".to_string()),
+                None,
+            );
+            continue;
+        }
+
         if matches!(failed_kind, RdpErrorKind::Authentication | RdpErrorKind::Internal) {
             emit_state(&app, &sid, RdpState::Failed, Some(failed_message), Some(failed_kind));
             let _ = app.emit("sessions-changed", ());
@@ -1123,6 +1170,7 @@ fn build_config(
     params: &RdpConnectParams,
     width: u16,
     height: u16,
+    tls_only: bool,
     app: &AppHandle,
     pending: &RdpCertificatePendingMap,
 ) -> Result<ironrdp::client::config::Config> {
@@ -1152,7 +1200,9 @@ fn build_config(
         .with_desktop_height(height)
         .with_desktop_scale_factor(100)
         .with_color_depth(color_depth)
-        .with_credssp(true)
+        // Windows Server 2008 / 2008 R2 的 CredSSP 与 sspi-rs 不兼容（TLS alert 80 /
+        // TSRequest 解析失败）。tls_only 时只广告 TLS，走图形登录界面。
+        .with_credssp(!tls_only)
         .with_tls(true)
         .with_platform(MajorPlatformType::WINDOWS)
         .with_client_build(client_build())
@@ -1263,5 +1313,37 @@ impl ImageSnapshot {
             image::ExtendedColorType::Rgb8,
         )?;
         Ok(pack_frame(0, 0, self.width, self.height, &jpeg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_credssp_failure;
+
+    #[test]
+    fn detects_credssp_failures() {
+        assert!(looks_like_credssp_failure(
+            "连接失败: CredSSP(Negotiate) error: ..."
+        ));
+        assert!(looks_like_credssp_failure(
+            "TSRequest decode failed: invalid sequence tag identifier"
+        ));
+        assert!(looks_like_credssp_failure(
+            "TLS alert received: InternalError"
+        ));
+    }
+
+    #[test]
+    fn ignores_unrelated_failures() {
+        assert!(!looks_like_credssp_failure("connection reset by peer"));
+        assert!(!looks_like_credssp_failure("wrong password"));
+        assert!(!looks_like_credssp_failure(""));
+    }
+
+    #[test]
+    fn ignores_bad_credentials_even_in_credssp() {
+        assert!(!looks_like_credssp_failure(
+            "CredSSP: STATUS_LOGON_FAILURE (the password is incorrect)"
+        ));
     }
 }

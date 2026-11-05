@@ -1,12 +1,13 @@
 {
   "name": "rustterm-tauri",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "check:i18n": "node scripts/check-i18n.mjs",
     "build": "tsc --noEmit && vite build",
+    "build:release": "node scripts/build-release.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

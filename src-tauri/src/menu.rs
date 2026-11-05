@@ -43,8 +43,26 @@ pub fn build_with(handle: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
     )?;
 
     // 会话
+    //
+    // 「新建会话」放在最上面：想新建一个 RDP/VNC/SPICE 会话时不用绕到「工具」菜单
+    // 里找客户端。这几种会话的对话框各自独立（SSH 是表单，其余是逐项询问），
+    // 所以这里只做入口，具体流程仍然走各自的实现。
+    let s_new_local = MenuItem::with_id(handle, "sess-new-local", t("本地终端", "Local terminal"), true, None::<&str>)?;
+    let s_new_ssh = MenuItem::with_id(handle, "sess-new-ssh", t("SSH 会话…", "SSH session..."), true, None::<&str>)?;
+    let s_new_telnet = MenuItem::with_id(handle, "sess-new-telnet", t("Telnet 会话…", "Telnet session..."), true, None::<&str>)?;
+    let s_new_rdp = MenuItem::with_id(handle, "sess-new-rdp", t("RDP 会话…", "RDP session..."), true, None::<&str>)?;
+    let s_new_vnc = MenuItem::with_id(handle, "sess-new-vnc", t("VNC 会话…", "VNC session..."), true, None::<&str>)?;
+    let s_new_spice = MenuItem::with_id(handle, "sess-new-spice", t("SPICE 会话…", "SPICE session..."), true, None::<&str>)?;
+    let new_session_menu = Submenu::with_items(
+        handle,
+        t("新建会话", "New session"),
+        true,
+        &[&s_new_local, &s_new_ssh, &s_new_telnet, &s_new_rdp, &s_new_vnc, &s_new_spice],
+    )?;
+
     let save_session = MenuItem::with_id(handle, "sess-save", t("保存当前会话", "Save current session"), true, None::<&str>)?;
     let open_library = MenuItem::with_id(handle, "sess-library", t("会话管理器…", "Session manager..."), true, Some("Ctrl+L"))?;
+    let sep_new = PredefinedMenuItem::separator(handle)?;
     let sep2 = PredefinedMenuItem::separator(handle)?;
     let import_putty = MenuItem::with_id(handle, "sess-import-putty", t("导入 PuTTY 会话", "Import PuTTY sessions"), true, None::<&str>)?;
     let export_sessions = MenuItem::with_id(handle, "sess-export", t("导出会话…", "Export sessions..."), true, None::<&str>)?;
@@ -52,6 +70,8 @@ pub fn build_with(handle: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
     let sessions_menu = Submenu::with_items(
         handle, t("会话", "Sessions"), true,
         &[
+            &new_session_menu,
+            &sep_new,
             &save_session,
             &open_library,
             &sep2,
